@@ -1,0 +1,130 @@
+{
+  "name": "Episode TradingView scripts",
+  "publisher": "Episode Lab",
+  "language": "Pine Script v6",
+  "platform": "TradingView",
+  "license": "MPL-2.0",
+  "notice": "For personal use and research. Not financial advice. No profit guarantee. Statistics are calculated on historical data only.",
+  "repository": "https://github.com/Episode-lab/episode-tradingview",
+  "scripts": [
+    {
+      "id": "E1R",
+      "name": "Episode 1: Reversal",
+      "type": "overlay",
+      "plan": "free",
+      "summary": "Reversal moments on a closed bar from stretched momentum, trigger-line transition and directional pressure.",
+      "keywords": [
+        "reversal",
+        "momentum",
+        "pressure"
+      ],
+      "file": "scripts/E1R.pine",
+      "doc": "docs/E1R.md"
+    },
+    {
+      "id": "E2A",
+      "name": "Episode 2: Statistical Density",
+      "type": "separate pane",
+      "plan": "free",
+      "summary": "Unusual volume and range behavior; separates expansion events from absorption events.",
+      "keywords": [
+        "volume-analysis",
+        "statistics",
+        "absorption",
+        "anomaly"
+      ],
+      "file": "scripts/E2A.pine",
+      "doc": "docs/E2A.md"
+    },
+    {
+      "id": "E3P",
+      "name": "Episode 3: Pressure",
+      "type": "overlay dashboard",
+      "plan": "free",
+      "summary": "Multi-timeframe pressure dashboard with BTC/ETH correlation context.",
+      "keywords": [
+        "multi-timeframe",
+        "pressure",
+        "correlation",
+        "dashboard"
+      ],
+      "file": "scripts/E3P.pine",
+      "doc": "docs/E3P.md"
+    },
+    {
+      "id": "E4B",
+      "name": "Episode 4: Balance",
+      "type": "overlay dashboard",
+      "plan": "free (footprint needs paid plan)",
+      "summary": "Order-flow balance across spot and perpetual venues: dominance, climax, absorption, ignition.",
+      "keywords": [
+        "order-flow",
+        "footprint",
+        "delta",
+        "dashboard"
+      ],
+      "file": "scripts/E4B.pine",
+      "doc": "docs/E4B.md"
+    },
+    {
+      "id": "E5L",
+      "name": "Episode 5: Liquidity Density",
+      "type": "overlay",
+      "plan": "free (footprint needs paid plan)",
+      "summary": "Liquidation-density zones around confirmed pivots and their state: magnet, testing, absorption, loaded.",
+      "keywords": [
+        "liquidity",
+        "liquidation-levels",
+        "pivots",
+        "zones"
+      ],
+      "file": "scripts/E5L.pine",
+      "doc": "docs/E5L.md"
+    },
+    {
+      "id": "E6N",
+      "name": "Episode 6: Narrative",
+      "type": "overlay dashboard",
+      "plan": "paid",
+      "summary": "Context panel: cross-exchange flow, order blocks, support and resistance zones, liquidity behavior, multi-timeframe pressure.",
+      "keywords": [
+        "order-block",
+        "support-resistance",
+        "order-flow",
+        "dashboard"
+      ],
+      "file": "scripts/E6N.pine",
+      "doc": "docs/E6N.md"
+    },
+    {
+      "id": "E7M",
+      "name": "Episode 7: Macro",
+      "type": "overlay dashboard",
+      "plan": "free",
+      "summary": "Macro regime panel: interest rate, inflation, real yield, debt, GDP, M2, one 0-100 risk score.",
+      "keywords": [
+        "macroeconomics",
+        "dashboard",
+        "real-yield"
+      ],
+      "file": "scripts/E7M.pine",
+      "doc": "docs/E7M.md"
+    },
+    {
+      "id": "E8S",
+      "name": "Episode 8: Setup",
+      "type": "overlay",
+      "plan": "free",
+      "summary": "BUY/SELL setups from confirmed supply and demand zones; trade plan with stop-loss and take-profit levels (TP1-TP3); alerts; historical statistics.",
+      "keywords": [
+        "supply-and-demand",
+        "stop-loss",
+        "take-profit",
+        "retest",
+        "alerts"
+      ],
+      "file": "scripts/E8S.pine",
+      "doc": "docs/E8S.md"
+    }
+  ]
+}

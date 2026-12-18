@@ -1,6 +1,6 @@
 # Episode TradingView scripts
 
-Pine Script v6 indicators from [Episode Lab](https://github.com/Episode-lab). Each script is a context tool for the chart. None of them is a complete trading system.
+Pine Script v6 indicators from [Episode Lab](https://github.com/Episode-lab). Each script is a context tool for the chart. None of them is a complete trading system. Topics covered: reversal, order flow and footprint, order blocks, support and resistance zones, supply and demand zones, liquidity and liquidation levels, multi-timeframe pressure, macro dashboards, and stop-loss and take-profit trade plans.
 
 **Disclaimer.** These scripts are provided for personal use and research. They are not financial advice. They do not guarantee profit. Any statistics or results they show are calculated on historical data. Past results do not guarantee future results, and market conditions can change. TradingView may also object to some scripts because of their load on the chart engine. Use them at your own risk.
 

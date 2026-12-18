@@ -1,0 +1,21 @@
+# Episode TradingView scripts
+
+> Pine Script v6 indicators for TradingView by Episode Lab. Topics: reversal, order flow, order blocks, support and resistance zones, supply and demand, liquidity, macro dashboard, stop-loss and take-profit plan. For personal use and research. Not financial advice.
+
+License: MPL-2.0. Machine-readable list: scripts.json
+
+## Scripts
+
+- [E1R - Episode 1: Reversal](docs/E1R.md): Reversal moments on a closed bar from stretched momentum, trigger-line transition and directional pressure. Type: overlay. Plan: free.
+- [E2A - Episode 2: Statistical Density](docs/E2A.md): Unusual volume and range behavior; separates expansion events from absorption events. Type: separate pane. Plan: free.
+- [E3P - Episode 3: Pressure](docs/E3P.md): Multi-timeframe pressure dashboard with BTC/ETH correlation context. Type: overlay dashboard. Plan: free.
+- [E4B - Episode 4: Balance](docs/E4B.md): Order-flow balance across spot and perpetual venues: dominance, climax, absorption, ignition. Type: overlay dashboard. Plan: free (footprint needs paid plan).
+- [E5L - Episode 5: Liquidity Density](docs/E5L.md): Liquidation-density zones around confirmed pivots and their state: magnet, testing, absorption, loaded. Type: overlay. Plan: free (footprint needs paid plan).
+- [E6N - Episode 6: Narrative](docs/E6N.md): Context panel: cross-exchange flow, order blocks, support and resistance zones, liquidity behavior, multi-timeframe pressure. Type: overlay dashboard. Plan: paid.
+- [E7M - Episode 7: Macro](docs/E7M.md): Macro regime panel: interest rate, inflation, real yield, debt, GDP, M2, one 0-100 risk score. Type: overlay dashboard. Plan: free.
+- [E8S - Episode 8: Setup](docs/E8S.md): BUY/SELL setups from confirmed supply and demand zones; trade plan with stop-loss and take-profit levels (TP1-TP3); alerts; historical statistics. Type: overlay. Plan: free.
+
+## Limits
+
+- Results and statistics come from historical data and do not guarantee future results.
+- E6N needs a paid TradingView plan. Full footprint in E4B and E5L needs a paid plan.

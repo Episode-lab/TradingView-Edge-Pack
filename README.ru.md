@@ -1,5 +1,7 @@
 # Скрипты Episode для TradingView
 
+![Pine Script v6](https://img.shields.io/badge/Pine_Script-v6-E8761F) ![Platform](https://img.shields.io/badge/platform-TradingView-2d2d2d) ![Scripts](https://img.shields.io/badge/scripts-8-E8761F) ![License](https://img.shields.io/badge/license-MPL--2.0-2d2d2d) ![Not financial advice](https://img.shields.io/badge/not-financial_advice-8a8a8a)
+
 Индикаторы на Pine Script v6 от [Episode Lab](https://github.com/Episode-lab). Каждый скрипт — инструмент контекста для графика. Ни один из них не является готовой торговой системой.
 
 **Отказ от ответственности.** Скрипты предоставлены для личного использования и исследований. Это не финансовая рекомендация. Скрипты не гарантируют прибыль. Любая статистика и результаты на графике рассчитаны на исторических данных. Прошлые результаты не гарантируют будущих, условия рынка могут измениться. У TradingView также могут быть претензии к некоторым скриптам из-за нагрузки на движок графика. Используйте на свой риск.

@@ -1,0 +1,1070 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Dev0880 / Episode Lab
+//@version=6
+// Narrative Analytical Engine — Cross-Exchange + Momentum + VSA fusion
+indicator("Episode 6: Narrative", "E6:N", overlay=true, max_bars_back=5000)
+
+import liquid-trader/ErrorFunctions/3 as err
+import TradingView/Color/2 as clr
+
+// Inputs
+
+string GRP_MODE = "Trading Mode"
+string i_mode   = input.string("Intraday", "Mode", options=["Scalp", "Intraday", "Swing"],
+     tooltip="Scalp: 1m–5m TF. Analysis of 100x liquidations. Micro-delta spikes.\nIntraday: 15m–1h TF. Analysis of 50x liquidations and Daily OB.\nSwing: 4h–Daily TF. Analysis of CME Spot and 10x–25x liquidations.",
+     group=GRP_MODE)
+
+string GRP_EXCH        = "Cross-Exchange Engine"
+float  i_vfi_threshold = input.float(5.0, "VFI Direction Threshold %", minval=0.1, maxval=50.0, step=0.5,
+     tooltip="Minimum absolute delta dominance (%) required to classify directional bias.\nBelow this value the engine treats the market as balanced and assigns a neutral signal.\nLower values (1–3%) make the engine more sensitive — suitable for scalping low-volatility ranges.\nHigher values (10–20%) filter out noise and focus on strong institutional imbalances only.",
+     group=GRP_EXCH)
+bool   i_use_fp        = input.bool(false, "LTF Precision Mode",
+     tooltip="When enabled, uses a lower-timeframe range-weighted direction signal instead of the current bar OHLC proxy.\nThis gives a more granular directional estimate for the VFI delta calculation.\nAvailable on all TradingView plan types — no Premium subscription required.\nDisable on lower-end devices if rendering is slow.",
+     group=GRP_EXCH)
+
+// MTF: 4 TFs auto-selected by mode
+// Scalp: 1 / 5 / 15 / 60   Intraday: 5 / 15 / 60 / 240   Swing: 15 / 60 / 240 / D
+string i_tf1 = i_mode == "Scalp" ? "1"   : i_mode == "Intraday" ? "5"   : "15"
+string i_tf2 = i_mode == "Scalp" ? "5"   : i_mode == "Intraday" ? "15"  : "60"
+string i_tf3 = i_mode == "Scalp" ? "15"  : i_mode == "Intraday" ? "60"  : "240"
+string i_tf4 = i_mode == "Scalp" ? "60"  : i_mode == "Intraday" ? "240" : "D"
+
+string GRP_UI      = "Dashboard"
+bool   i_show      = input.bool(true, "Show Panel", group=GRP_UI)
+string i_pos       = input.string("Top Right", "Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=GRP_UI)
+string i_sz        = input.string("Small",     "Size",     options=["Tiny", "Small", "Normal", "Large"], group=GRP_UI)
+bool   i_light_mode = input.bool(false, "Light Mode (Day)", group=GRP_UI)
+string i_lang      = input.string("RU", "Language / Язык", options=["RU", "EN"], group=GRP_UI)
+
+string GRP_MOD        = "DEBUG & MODULAR CONTROLS"
+bool   enable_ob      = input.bool(true,  "Enable Structural Imbalance",
+     tooltip="Enables the Order Block engine.\nDetects high-volume pivot zones where institutional players placed significant buy or sell orders.\nUsed to identify Support and Resistance zones, directional entry bias, and R/R calculation.\nDisabling removes OB boxes from the chart and forces pure VFI/delta-based signals.",
+     group=GRP_MOD)
+bool   enable_density = input.bool(true,  "Enable Liquidity Flow",
+     tooltip="Enables the Liquidity Density engine.\nTracks volume concentration and lognormal probability to detect Climax, Magnet, Trap, and Blow-Off market states.\nDrives the Market Phase label and the Confidence Score decay logic.\nDisabling removes density-based warnings and phase classification.",
+     group=GRP_MOD)
+bool   enable_momentum= input.bool(true,  "Enable Volume Velocity",
+     tooltip="Enables the MTF Momentum engine.\nTracks cross-timeframe pressure alignment across 4 auto-selected timeframes and 2 LTF sub-bars.\nUsed to classify MTF Sync status (IDLE / ACTIVE / IGNITION) and drive the Confidence Score.\nDisabling removes MTF sync data and reduces signal quality on trending markets.",
+     group=GRP_MOD)
+bool   show_debug     = input.bool(false, "Show Debug Panel (Raw Data)",
+     tooltip="Shows a secondary bottom-left table with raw internal values for diagnostic purposes.\nIncludes: per-exchange delta, CME/Perp pressure %, OB levels, density state, climax probabilities, and ALMA dominance.\nIntended for development and calibration only. Has no effect on the main analytics panel.",
+     group=GRP_MOD)
+
+string GRP_OB_STYLE  = "Structural Zones Style"
+color  i_bull_color  = input.color(color.teal, "Bullish Zone Color",   group=GRP_OB_STYLE)
+int    i_bull_transp = input.int(90,            "Bullish Transparency", minval=0, maxval=99, group=GRP_OB_STYLE)
+color  i_bear_color  = input.color(color.red,   "Bearish Zone Color",   group=GRP_OB_STYLE)
+int    i_bear_transp = input.int(90,            "Bearish Transparency", minval=0, maxval=99, group=GRP_OB_STYLE)
+bool   i_ob_border   = input.bool(true,         "Show Zone Borders",    group=GRP_OB_STYLE)
+bool   _ru           = i_lang == "RU"
+
+// Types and methods
+
+type MarketData
+    string symbol
+    bool   enabled
+    bool   is_perp
+    float  price
+    float  open_p
+    float  volume
+    float  usd_volume
+    float  pressure_pct
+
+type VolumeAnalytics
+    float spot_total
+    float perp_total
+    float global_usd
+    float intensity_index
+
+type OBLevel
+    float top
+    float bot
+    bool  is_bull
+
+method fetch_data(MarketData this, simple string tf_str) =>
+    if this.enabled
+        [rc, ro, rv] = request.security(this.symbol, tf_str, [close, open, volume], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        this.price      := nz(rc, nz(this.price, 0.0))
+        this.open_p     := nz(ro, nz(this.open_p, this.price))
+        this.volume     := nz(rv, 0.0)
+        this.usd_volume := this.price * this.volume
+    this
+
+method fetch_data_cme(MarketData this, simple string tf_str) =>
+    if this.enabled
+        [rc, ro, rv] = request.security(this.symbol, tf_str, [close, open, volume], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        this.price  := nz(rc, nz(this.price, 0.0))
+        this.open_p := nz(ro, nz(this.open_p, this.price))
+        bool is_weekend    = dayofweek == dayofweek.saturday or dayofweek == dayofweek.sunday
+        bool volume_frozen = nz(rv, 0.0) == nz(this.volume, -1.0) and nz(rv, 0.0) > 0
+        this.volume     := (is_weekend or volume_frozen) ? 0.0 : nz(rv, 0.0)
+        this.usd_volume := this.price * this.volume
+    this
+
+method normalize(MarketData this, float baseline, float multiplier = 1.0) =>
+    this.usd_volume := this.usd_volume * multiplier
+    this
+
+method calc_pressure(MarketData this, int sma_len) =>
+    float baseline    = ta.sma(this.usd_volume, sma_len)
+    float pct         = baseline > 0.0 ? (this.usd_volume / baseline) * 50.0 : 0.0
+    this.pressure_pct := this.volume == 0.0 ? 0.0 : math.min(100.0, math.max(0.0, pct))
+    this
+
+method bar_dir(MarketData this) =>
+    this.price > this.open_p ? 1.0 : this.price < this.open_p ? -1.0 : 0.0
+
+method format_volume(MarketData this) =>
+    float av = math.abs(this.usd_volume)
+    av >= 1e9 ? str.format("{0,number,#.##}B", this.usd_volume / 1e9) :
+     av >= 1e6 ? str.format("{0,number,#.##}M", this.usd_volume / 1e6) :
+     av >= 1e3 ? str.format("{0,number,#.##}K", this.usd_volume / 1e3) :
+     str.format("{0,number,#.##}", this.usd_volume)
+
+method get_pressure_color(MarketData this) =>
+    clr.fromMultiStepGradient(this.pressure_pct, array.from(40.0, 65.0, 90.0),
+         array.from(color.new(color.gray, 50), color.teal, color.fuchsia), "oklch")
+
+method get_pressure_gauge(MarketData this) =>
+    str.tostring(math.round(this.pressure_pct)) + "%"
+
+method calc_intensity(VolumeAnalytics this, float delta, float total, float dom_pct, bool dist_zone, bool div_active) =>
+    float dom_adj         = dist_zone and div_active ? -100.0 : dom_pct
+    this.intensity_index := dist_zone and div_active ? 100.0 : 50.0 + (math.abs(dom_adj) / 2.0)
+    this
+
+method format_ui(VolumeAnalytics this) =>
+    float av = math.abs(this.global_usd)
+    av >= 1e9 ? str.format("{0,number,#.##}B", this.global_usd / 1e9) :
+     av >= 1e6 ? str.format("{0,number,#.##}M", this.global_usd / 1e6) :
+     av >= 1e3 ? str.format("{0,number,#.##}K", this.global_usd / 1e3) :
+     str.format("{0,number,#.##}", this.global_usd)
+
+// Format helpers
+
+f_fmt_vol(float v) =>
+    float av = math.abs(v)
+    if av >= 1e9
+        str.tostring(v / 1e9, "#.##") + "B"
+    else if av >= 1e6
+        str.tostring(v / 1e6, "#.##") + "M"
+    else if av >= 1e3
+        str.tostring(v / 1e3, "#.##") + "K"
+    else
+        str.tostring(v, "#.##")
+
+f_fmt_delta(float d) =>
+    (d >= 0 ? "+" : "") + f_fmt_vol(d)
+
+f_balance_bar(float pct) =>
+    float  safe_pct = math.max(-100.0, math.min(100.0, pct))
+    string sig      = safe_pct >= 0 ? "+" : "-"
+    sig + str.tostring(math.round(math.abs(safe_pct))) + "%"
+
+// Order block detection
+// Scalp: len=5  Intraday: len=15  Swing: len=30
+
+int ob_len = i_mode == "Scalp" ? 5 : i_mode == "Intraday" ? 15 : 30
+
+var array<float> bull_ob_top = array.new_float()
+var array<float> bull_ob_bot = array.new_float()
+var array<int>   bull_ob_bar = array.new_int()
+var array<float> bear_ob_top = array.new_float()
+var array<float> bear_ob_bot = array.new_float()
+var array<int>   bear_ob_bar = array.new_int()
+var array<float> bull_ob_vol = array.new_float()
+var array<float> bear_ob_vol = array.new_float()
+float atr_val = ta.atr(14)
+
+// Pivot calls with literal constants (Pine v6 simple int requirement)
+float _ph5  = ta.pivothigh(volume, 5,  5)
+float _ph15 = ta.pivothigh(volume, 15, 15)
+float _ph30 = ta.pivothigh(volume, 30, 30)
+float _pl5  = ta.pivotlow(volume,  5,  5)
+float _pl15 = ta.pivotlow(volume,  15, 15)
+float _pl30 = ta.pivotlow(volume,  30, 30)
+float ph_vol = i_mode == "Scalp" ? _ph5 : i_mode == "Intraday" ? _ph15 : _ph30
+float pl_vol = i_mode == "Scalp" ? _pl5 : i_mode == "Intraday" ? _pl15 : _pl30
+
+// Bearish OB: institutional sell wall → high to hl2
+if not na(ph_vol)
+    array.unshift(bear_ob_top, high[ob_len])
+    array.unshift(bear_ob_bot, hl2[ob_len])
+    array.unshift(bear_ob_bar, bar_index - ob_len)
+    array.unshift(bear_ob_vol, volume[ob_len] * close[ob_len])
+
+// Bullish OB: institutional demand zone → hl2 to low
+if not na(pl_vol)
+    array.unshift(bull_ob_top, hl2[ob_len])
+    array.unshift(bull_ob_bot, low[ob_len])
+    array.unshift(bull_ob_bar, bar_index - ob_len)
+    array.unshift(bull_ob_vol, volume[ob_len] * close[ob_len])
+
+// Breaker mitigation: deactivate on full-range cross or directional invalidity
+int bull_sz = array.size(bull_ob_top)
+if bull_sz > 0
+    for i = bull_sz - 1 to 0
+        bool breached   = close < array.get(bull_ob_bot, i)
+        bool ghost_bull = array.get(bull_ob_bot, i) > close + atr_val
+        if breached or ghost_bull
+            array.remove(bull_ob_top, i)
+            array.remove(bull_ob_bot, i)
+            array.remove(bull_ob_bar, i)
+            if array.size(bull_ob_vol) > i
+                array.remove(bull_ob_vol, i)
+
+int bear_sz = array.size(bear_ob_top)
+if bear_sz > 0
+    for i = bear_sz - 1 to 0
+        bool breached   = close > array.get(bear_ob_top, i)
+        bool ghost_bear = array.get(bear_ob_top, i) < close - atr_val
+        if breached or ghost_bear
+            array.remove(bear_ob_top, i)
+            array.remove(bear_ob_bot, i)
+            array.remove(bear_ob_bar, i)
+            if array.size(bear_ob_vol) > i
+                array.remove(bear_ob_vol, i)
+
+int max_obs = 10
+while array.size(bull_ob_top) > max_obs
+    array.pop(bull_ob_top)
+    array.pop(bull_ob_bot)
+    array.pop(bull_ob_bar)
+    if array.size(bull_ob_vol) > 0
+        array.pop(bull_ob_vol)
+while array.size(bear_ob_top) > max_obs
+    array.pop(bear_ob_top)
+    array.pop(bear_ob_bot)
+    array.pop(bear_ob_bar)
+    if array.size(bear_ob_vol) > 0
+        array.pop(bear_ob_vol)
+
+// Nearest bull and bear OBs
+float bull_top         = na
+float bull_bot         = na
+float bear_top         = na
+float bear_bot         = na
+float bull_vol_nearest = na
+float bear_vol_nearest = na
+float min_dist_bull = 1e10
+float min_dist_bear = 1e10
+int   bull_n = array.size(bull_ob_top)
+int   bear_n = array.size(bear_ob_top)
+
+if bull_n > 0
+    for i = 0 to bull_n - 1
+        float mid   = (array.get(bull_ob_top, i) + array.get(bull_ob_bot, i)) * 0.5
+        float d     = math.abs(mid - close)
+        bool  valid = array.get(bull_ob_top, i) <= close + atr_val
+        if d < min_dist_bull and valid
+            min_dist_bull    := d
+            bull_top         := array.get(bull_ob_top, i)
+            bull_bot         := array.get(bull_ob_bot, i)
+            bull_vol_nearest := array.size(bull_ob_vol) > i ? array.get(bull_ob_vol, i) : na
+
+if bear_n > 0
+    for i = 0 to bear_n - 1
+        float mid   = (array.get(bear_ob_top, i) + array.get(bear_ob_bot, i)) * 0.5
+        float d     = math.abs(mid - close)
+        bool  valid = array.get(bear_ob_bot, i) >= close - atr_val
+        if d < min_dist_bear and valid
+            min_dist_bear    := d
+            bear_top         := array.get(bear_ob_top, i)
+            bear_bot         := array.get(bear_ob_bot, i)
+            bear_vol_nearest := array.size(bear_ob_vol) > i ? array.get(bear_ob_vol, i) : na
+
+bool   ob_bull_valid = not na(bull_top)
+bool   ob_bear_valid = not na(bear_top)
+bool   ob_is_bull    = ob_bull_valid and (not ob_bear_valid or min_dist_bull <= min_dist_bear)
+float  ob_top        = ob_is_bull ? bull_top : bear_top
+float  ob_bot        = ob_is_bull ? bull_bot : bear_bot
+bool   ob_valid      = ob_bull_valid or ob_bear_valid
+
+// MTF pressure core
+
+f_quant_core() =>
+    float e   = ta.ema(close, 50)
+    float e_d = close > 0 ? ((close - e) / close) * 1000.0 : 0.0
+    float mean = ta.sma(e_d, 200)
+    float std  = ta.stdev(e_d, 200)
+    float z    = std > 0 ? (e_d - mean) / std : 0.0
+    float prob = err.cdf(z)
+    int   dir  = prob >= 0.5 ? 1 : -1
+    [prob, dir]
+
+[prob1, dir1] = request.security(syminfo.tickerid, i_tf1, f_quant_core(), lookahead=barmerge.lookahead_off)
+[prob2, dir2] = request.security(syminfo.tickerid, i_tf2, f_quant_core(), lookahead=barmerge.lookahead_off)
+[prob3, dir3] = request.security(syminfo.tickerid, i_tf3, f_quant_core(), lookahead=barmerge.lookahead_off)
+[prob4, dir4] = request.security(syminfo.tickerid, i_tf4, f_quant_core(), lookahead=barmerge.lookahead_off)
+
+// RVOL
+
+float avg_vol       = ta.sma(volume, 50)
+float rvol          = avg_vol > 0 ? volume / avg_vol : 1.0
+
+// VFI aggregation
+
+int   i_sma_len    = 50
+int   i_zscore_len = 200
+int   i_alma_len   = 9
+float i_alma_off   = 0.85
+float i_alma_sig   = 6.0
+int   i_wave_sm    = 20
+
+var binance_perp  = MarketData.new("BINANCE:BTCUSDT.P",  true,  true,  0.0, 0.0, 0.0, 0.0, 0.0)
+var binance_spot  = MarketData.new("BINANCE:BTCUSDT",    true,  false, 0.0, 0.0, 0.0, 0.0, 0.0)
+var bybit_perp    = MarketData.new("BYBIT:BTCUSDT.P",    true,  true,  0.0, 0.0, 0.0, 0.0, 0.0)
+var bybit_spot    = MarketData.new("BYBIT:BTCUSDT",      true,  false, 0.0, 0.0, 0.0, 0.0, 0.0)
+var okx_perp      = MarketData.new("OKX:BTCUSDT.P",     true,  true,  0.0, 0.0, 0.0, 0.0, 0.0)
+var okx_spot      = MarketData.new("OKX:BTCUSDT",       true,  false, 0.0, 0.0, 0.0, 0.0, 0.0)
+var coinbase_spot = MarketData.new("COINBASE:BTCUSD",   true,  false, 0.0, 0.0, 0.0, 0.0, 0.0)
+var cme_perp      = MarketData.new("CME:BTC1!",         true,  true,  0.0, 0.0, 0.0, 0.0, 0.0)
+
+binance_perp.fetch_data(timeframe.period)
+binance_spot.fetch_data(timeframe.period)
+bybit_perp.fetch_data(timeframe.period)
+bybit_spot.fetch_data(timeframe.period)
+okx_perp.fetch_data(timeframe.period)
+okx_spot.fetch_data(timeframe.period)
+coinbase_spot.fetch_data(timeframe.period)
+cme_perp.fetch_data_cme(timeframe.period)
+
+// OKX normalization: SMA-ratio vs Binance baseline
+float bp_sma = ta.sma(binance_perp.usd_volume, i_sma_len)
+float bs_sma = ta.sma(binance_spot.usd_volume, i_sma_len)
+float op_sma = ta.sma(okx_perp.usd_volume,     i_sma_len)
+float os_sma = ta.sma(okx_spot.usd_volume,      i_sma_len)
+float baseline_sma    = bp_sma > 0.0 ? bp_sma : bs_sma
+float okx_perp_mult   = op_sma > 0.0 ? (baseline_sma / op_sma) : 1.0
+float okx_spot_mult   = (os_sma > 0.0 and bs_sma > 0.0) ? (bs_sma / os_sma) : 1.0
+okx_perp.normalize(baseline_sma, okx_perp_mult)
+okx_spot.normalize(baseline_sma, okx_spot_mult)
+
+binance_perp.calc_pressure(i_sma_len)
+binance_spot.calc_pressure(i_sma_len)
+bybit_perp.calc_pressure(i_sma_len)
+bybit_spot.calc_pressure(i_sma_len)
+okx_perp.calc_pressure(i_sma_len)
+okx_spot.calc_pressure(i_sma_len)
+coinbase_spot.calc_pressure(i_sma_len)
+cme_perp.calc_pressure(i_sma_len)
+
+var analytics = VolumeAnalytics.new(0.0, 0.0, 0.0, 50.0)
+analytics.spot_total := nz(binance_spot.usd_volume) + nz(bybit_spot.usd_volume) + nz(okx_spot.usd_volume) + nz(coinbase_spot.usd_volume)
+analytics.perp_total := nz(binance_perp.usd_volume) + nz(bybit_perp.usd_volume) + nz(okx_perp.usd_volume) + nz(cme_perp.usd_volume)
+analytics.global_usd := analytics.spot_total + analytics.perp_total
+
+float spot_base_vol   = close > 0 ? (analytics.spot_total / close) : 0.0
+float perp_base_vol   = close > 0 ? (analytics.perp_total / close) : 0.0
+float global_base_vol = spot_base_vol + perp_base_vol
+
+float rng_bar             = high - low
+float flux_pos_frac       = rng_bar > 0 ? (close - low) / rng_bar : 0.5
+float flux_neg_frac       = rng_bar > 0 ? (high - close) / rng_bar : 0.5
+float flux_dir            = flux_pos_frac * 2.0 - 1.0
+
+// LTF sub-TF fetch (moved here so active_dir can use ltf1 bars)
+string ltf1_tf = switch timeframe.period
+    "D"   => "240"
+    "240" => "60"
+    "60"  => "15"
+    "15"  => "5"
+    => "5"
+string ltf2_tf = switch timeframe.period
+    "D"   => "60"
+    "240" => "15"
+    "60"  => "5"
+    "15"  => "1"
+    => "1"
+[ltf1_c, ltf1_h, ltf1_l, ltf1_v, ltf1_atr_r] = request.security(syminfo.tickerid, ltf1_tf, [close, high, low, volume, ta.atr(14)], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+[ltf2_c, ltf2_h, ltf2_l, ltf2_v, ltf2_atr_r] = request.security(syminfo.tickerid, ltf2_tf, [close, high, low, volume, ta.atr(14)], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+// LTF Precision Mode: range-weighted direction on the sub-TF bar
+// Better than current-bar OHLC proxy — uses finer timeframe's candle structure
+float ltf1_rng_p = nz(ltf1_h, high) - nz(ltf1_l, low)
+float ltf1_dir_p = ltf1_rng_p > 0 ? (nz(ltf1_c, close) - nz(ltf1_l, low)) / ltf1_rng_p * 2.0 - 1.0 : flux_dir
+float active_dir  = i_use_fp ? ltf1_dir_p : flux_dir
+
+float delta_vol           = global_base_vol * active_dir
+
+float smoothed_delta      = ta.alma(delta_vol, i_alma_len, i_alma_off, i_alma_sig)
+float smoothed_total      = ta.alma(global_base_vol, i_alma_len, i_alma_off, i_alma_sig)
+float dom_pct_raw         = smoothed_total > 0 ? (smoothed_delta / smoothed_total) * 100.0 : 0.0
+
+// VFI alias → feeds existing E5 logic
+float total_vol           = analytics.global_usd
+float total_delta         = smoothed_delta * close
+float global_vfi_val      = dom_pct_raw
+float global_vfi_c        = math.max(-100.0, math.min(100.0, global_vfi_val))
+
+// ── LOGNORMAL PROBABILITY ENGINE ─────────────────────────────────────────────
+float ln_gvol       = math.log(math.max(global_base_vol, 1.0))
+float ln_vol_avg    = ta.sma(ln_gvol, i_zscore_len)
+float ln_vol_std    = ta.stdev(ln_gvol, i_zscore_len)
+float vol_zscore    = ln_vol_std > 0 ? (ln_gvol - ln_vol_avg) / ln_vol_std : 0.0
+float climax_vol_prob = err.cdf(vol_zscore)
+
+f_zscore(float data, int length) =>
+    float m = ta.sma(data, length)
+    float s = ta.stdev(data, length)
+    s > 0 ? (data - m) / s : 0.0
+
+float delta_zscore      = f_zscore(delta_vol, i_zscore_len)
+float climax_delta_prob = err.cdf(math.abs(delta_zscore))
+
+
+
+// LTF intensity
+
+f_ltf_intensity(float c, float h, float l, float v, float atr_r, int sm) =>
+    float rng_v    = nz(h, c) - nz(l, c)
+    float pos_frac = rng_v > 0 ? (nz(c) - nz(l)) / rng_v : 0.5
+    float usd_v    = nz(v, 0.0) * nz(c, close)
+    float d_raw    = usd_v * (pos_frac * 2.0 - 1.0)
+    float sm_d     = ta.ema(d_raw, sm)
+    float sm_t     = ta.ema(usd_v, sm)
+    float dom      = sm_t > 0 ? (sm_d / sm_t) * 100.0 : 0.0
+    float inten    = 50.0 + math.abs(dom) / 2.0
+    float avg_a    = ta.sma(nz(atr_r), 50)
+    bool  squeezed = avg_a > 0 and nz(atr_r) < avg_a * 0.85
+    [inten, dom >= 0.0, squeezed]
+
+[ltf1_intensity, ltf1_is_long, ltf1_squeezed] = f_ltf_intensity(ltf1_c, ltf1_h, ltf1_l, ltf1_v, ltf1_atr_r, 9)
+[ltf2_intensity, ltf2_is_long, ltf2_squeezed] = f_ltf_intensity(ltf2_c, ltf2_h, ltf2_l, ltf2_v, ltf2_atr_r, 9)
+
+bool ltf1_growing = ltf1_intensity > nz(ltf1_intensity[1], 50.0)
+bool ltf2_growing = ltf2_intensity > nz(ltf2_intensity[1], 50.0)
+
+float spot_wave      = ta.ema(analytics.spot_total, i_wave_sm)
+float perp_wave      = ta.ema(analytics.perp_total, i_wave_sm)
+bool  distribution_zone = perp_wave > spot_wave
+analytics.calc_intensity(smoothed_delta, smoothed_total, dom_pct_raw, distribution_zone, false)
+
+float combined_power = (analytics.intensity_index + ltf1_intensity + ltf2_intensity) / 3.0
+var float prev_ai    = 50.0
+bool curr_growing    = analytics.intensity_index > prev_ai
+prev_ai             := analytics.intensity_index
+
+bool all_growing     = curr_growing and ltf1_growing and ltf2_growing
+bool all_long        = dom_pct_raw >= 0.0 and ltf1_is_long and ltf2_is_long
+bool all_short       = dom_pct_raw < 0.0 and not ltf1_is_long and not ltf2_is_long
+bool agg_ignition    = combined_power > 80.0 and all_growing
+bool agg_active      = not agg_ignition and combined_power > 60.0
+
+// Shortcuts for E5 divergence engine
+// Each exchange uses its own close-vs-open directional signal via bar_dir()
+float cme_v  = cme_perp.usd_volume
+float cme_d  = cme_v  * (cme_perp.volume  > 0 ? cme_perp.bar_dir()      : 0.0)
+float bn_v   = binance_spot.usd_volume
+float bn_d   = bn_v   * binance_spot.bar_dir()
+float bp_v   = binance_perp.usd_volume
+float bp_d   = bp_v   * binance_perp.bar_dir()
+float byp_v  = bybit_perp.usd_volume
+float byp_d  = byp_v  * bybit_perp.bar_dir()
+float ok_v   = okx_spot.usd_volume
+float ok_d   = ok_v   * okx_spot.bar_dir()
+float okp_vn = okx_perp.usd_volume
+float okp_dn = okp_vn * okx_perp.bar_dir()
+float ok_vn  = okx_spot.usd_volume
+float ok_dn  = ok_vn  * okx_spot.bar_dir()
+float cb_v   = coinbase_spot.usd_volume
+float cb_d   = cb_v   * coinbase_spot.bar_dir()
+
+// Synthetic spot pressure vs perp divergence
+
+float cme_pressure  = nz(cme_v) > 0 ? nz(cme_d) / nz(cme_v) * 100.0 : 0.0
+float bp_prs        = nz(bp_v)  > 0 ? nz(bp_d)  / nz(bp_v)  * 100.0 : 0.0
+float byp_prs       = nz(byp_v) > 0 ? nz(byp_d) / nz(byp_v) * 100.0 : 0.0
+float okp_prs       = okp_vn > 0.0 ? okp_dn / okp_vn * 100.0 : 0.0
+float perp_pressure = (bp_prs + byp_prs + okp_prs) / 3.0
+float retail_spot_vol = nz(bn_v) + ok_vn + nz(cb_v)
+float retail_spot_p   = retail_spot_vol > 0.0 ? (nz(bn_d) + ok_dn + nz(cb_d)) / retail_spot_vol * 100.0 : 0.0
+bool  cme_active     = nz(cme_v) > 0
+float synthetic_spot = cme_active ? cme_pressure * 0.6 + retail_spot_p * 0.4 : retail_spot_p
+string spot_ref_mode = cme_active ? (_ru ? "CME + Ретейл" : "CME + Retail") : (_ru ? "Только Ретейл" : "Retail Only")
+float spot_vs_perp   = math.abs(synthetic_spot - perp_pressure)
+bool  is_fake_trend  = spot_vs_perp > 50.0 and perp_pressure >  synthetic_spot + 50.0
+bool  is_inst_accum  = spot_vs_perp > 50.0 and synthetic_spot > perp_pressure  + 50.0
+bool  is_manip_perp  = math.abs(perp_pressure) > 80.0 and math.abs(synthetic_spot) < 20.0
+bool  is_strong_conf = math.abs(synthetic_spot) > 30.0 and math.abs(perp_pressure) > 30.0 and (synthetic_spot > 0) == (perp_pressure > 0)
+bool  spot_confirms  = (synthetic_spot > 20.0 and perp_pressure > 20.0) or (synthetic_spot < -20.0 and perp_pressure < -20.0)
+string manip_status = "Neutral"
+if is_fake_trend
+    manip_status := "FAKE TREND"
+else if is_inst_accum
+    manip_status := "INST_ACCUM"
+else if is_manip_perp
+    manip_status := "MM TRAP"
+else if is_strong_conf
+    manip_status := "CONFIRMED"
+bool   combat_spot_wins = math.abs(synthetic_spot) > math.abs(perp_pressure)
+string combat_result    = combat_spot_wins ? "Absorption" : "Speculative Drive"
+
+// POC target
+
+f_get_poc(int lookback) =>
+    float max_v = 0.0
+    float poc   = close
+    for i = 0 to lookback - 1
+        if volume[i] > max_v
+            max_v := volume[i]
+            poc   := (high[i] + low[i]) * 0.5
+    poc
+
+float poc_price      = f_get_poc(200)
+bool  tgt_is_support = poc_price <= close
+float target_price   = poc_price
+
+// Composite score
+
+// MTF quant pressure (4 TFs via f_quant_core)
+int    mtf_long_cnt  = (nz(dir1) > 0 ? 1 : 0) + (nz(dir2) > 0 ? 1 : 0) + (nz(dir3) > 0 ? 1 : 0) + (nz(dir4) > 0 ? 1 : 0)
+int    mtf_agree     = math.max(mtf_long_cnt, 4 - mtf_long_cnt)
+bool   mtf_long_bias = mtf_long_cnt >= 4 - mtf_long_cnt
+int    mtf_sum       = nz(dir1) + nz(dir2) + nz(dir3) + nz(dir4)
+string mtf_status = "Idle"
+if agg_ignition or mtf_agree == 4
+    mtf_status := "IGNITION"
+else if agg_active or mtf_agree == 3
+    mtf_status := "ACTIVE"
+
+bool   spot_bull    = synthetic_spot > 0
+int    tf_align_cnt = (nz(dir1) > 0 == spot_bull ? 1 : 0) + (nz(dir2) > 0 == spot_bull ? 1 : 0) + (nz(dir3) > 0 == spot_bull ? 1 : 0) + (nz(dir4) > 0 == spot_bull ? 1 : 0)
+// Climax override: if any climax prob > 0.95, MTF alignment is irrelevant — focus on mean reversion
+bool   climax_override = climax_vol_prob > 0.95 or climax_delta_prob > 0.95
+// Confidence decay: rising climax vol while price is inside an OB = trend hitting a wall
+bool   at_ob_wall   = (ob_bull_valid and close >= bull_bot and close <= bull_top) or (ob_bear_valid and close >= bear_bot and close <= bear_top)
+float  wall_penalty = at_ob_wall and climax_vol_prob > nz(climax_vol_prob[1]) ? climax_vol_prob * 15.0 : 0.0
+// Alignment bonus: synthetic_spot + perp both confirm MTF bias direction
+float  align_bonus  = spot_confirms and (mtf_long_bias == spot_bull) ? 10.0 : 0.0
+bool   is_manip_signal  = manip_status == "FAKE TREND" or manip_status == "MM TRAP"
+float  tf_component     = tf_align_cnt * 10.0
+float  pwr_component    = combined_power * 0.4
+float  prob_component   = climax_vol_prob * 20.0
+float  manip_penalty    = is_manip_signal ? 20.0 : 0.0
+float  trend_score      = tf_component + pwr_component + prob_component + align_bonus - manip_penalty - wall_penalty
+float  climax_base      = 50.0 + (1.0 - combined_power / 100.0) * 30.0
+float  climax_score     = climax_base - (is_manip_signal ? 10.0 : 0.0) - wall_penalty
+float  raw_score        = math.max(0.0, math.min(100.0, climax_override ? climax_score : trend_score))
+float  score            = climax_vol_prob > 0.92 ? math.min(raw_score, 49.0) : raw_score
+float  dp_score     = score
+bool   pressure_dom = score > 85.0 and mtf_status != "Idle" and not climax_override
+
+// Bounce probability
+
+float momentum_score = score
+float vfi_abs      = math.min(math.abs(global_vfi_c), 100.0)
+float bounce_raw   = score * 0.5 + vfi_abs * 0.5
+float breakout_raw = (100.0 - score) * 0.7 + (100.0 - vfi_abs) * 0.3
+float total_p      = math.max(bounce_raw + breakout_raw, 1.0)
+int   prob_bounce  = math.round(bounce_raw / total_p * 100.0)
+int   prob_brk     = 100 - prob_bounce
+
+// Density state
+
+// is_absorption upgraded: use GVD+ lognormal climax probability
+bool   is_absorption  = climax_vol_prob >= 0.90 or climax_delta_prob >= 0.95
+bool   is_climax      = enable_density and is_absorption and momentum_score > 60.0
+// density_pct fused: VFI dom% + GVD+ analytics.intensity_index + lognormal vol prob
+float  density_pct    = enable_density ? math.min(
+     math.abs(global_vfi_c) * 0.5
+     + analytics.intensity_index * 0.3
+     + climax_vol_prob * 20.0, 100.0) : 0.0
+float  avg_pressure   = enable_density ? rvol * 10.0 : 0.0
+bool   is_trap        = enable_density and density_pct > 85.0 and momentum_score > 80.0
+bool   is_magnet      = enable_density and density_pct >= 95.0
+bool   is_blowoff     = enable_density and momentum_score > 90.0 and global_vfi_c > 30.0
+bool   is_high_density = density_pct > 75.0
+float  cme_raw        = total_vol > 0 ? nz(cme_v) / total_vol * 100.0 : 0.0
+var bool prev_magnet  = false
+bool   is_post_climax = enable_density and prev_magnet and math.abs(close - poc_price) > atr_val and not is_magnet
+prev_magnet          := is_magnet
+// Climax/Exhaustion has highest priority after POST-CLIMAX and MAGNET
+bool   is_climax_exhaustion = enable_density and (climax_delta_prob >= 0.95 or climax_vol_prob >= 0.95)
+string density_status = "ACTIVE"
+if not enable_density
+    density_status := "OFF"
+else if is_post_climax
+    density_status := "POST-CLIMAX"
+else if is_magnet
+    density_status := "MAGNET"
+else if is_climax_exhaustion
+    density_status := "CLIMAX / EXHAUSTION"
+else if is_trap
+    density_status := "TRAP"
+else if is_blowoff
+    density_status := "BLOW-OFF"
+else if is_climax
+    density_status := "CLIMAX"
+
+int  tf_minutes = timeframe.in_seconds() / 60
+bool tf_warn    = i_mode == "Scalp" and tf_minutes > 15
+
+float atr_mult  = i_mode == "Scalp" ? 0.5 : i_mode == "Swing" ? 3.0 : 1.5
+
+// Block 1: Institutional Pressure Priority Matrix
+int   pressure_dir  = global_vfi_c > i_vfi_threshold ? 1 : global_vfi_c < -i_vfi_threshold ? -1 : 0
+bool  ob_strong     = enable_ob and ob_valid and (pressure_dir == 0 or (ob_is_bull and pressure_dir > 0) or (not ob_is_bull and pressure_dir < 0))
+bool  ob_vs_pressure = enable_ob and ob_valid and pressure_dom and ((ob_is_bull and pressure_dir < 0) or (not ob_is_bull and pressure_dir > 0))
+
+// Entry side: CME/institutional pressure dominates when dominant
+bool   entry_long  = pressure_dom ? pressure_dir > 0 : (enable_ob and ob_valid ? ob_is_bull : tgt_is_support)
+float  entry_price = enable_ob and ob_valid ? (ob_top + ob_bot) * 0.5 : target_price
+float  ob_range    = enable_ob and ob_valid ? math.max(ob_top - ob_bot, atr_val * 0.1) : atr_val * atr_mult
+
+// Block 2 + Block 5: Active Target & Stop anchored to OB coordinates
+var float active_target = na
+var float active_stop   = na
+bool spot_manip = is_manip_perp or is_fake_trend
+
+if enable_ob and ob_valid
+    if entry_long
+        active_target := spot_manip ? poc_price : (not ob_is_bull ? ob_bot : entry_price + ob_range * 2.0 + atr_val * atr_mult)
+        active_stop   := ob_is_bull ? ob_bot * (1.0 - 0.001) : entry_price - atr_val * atr_mult
+    else
+        active_target := spot_manip ? poc_price : (ob_is_bull ? ob_top : entry_price - ob_range * 2.0 - atr_val * atr_mult)
+        active_stop   := not ob_is_bull ? ob_top * (1.0 + 0.001) : entry_price + atr_val * atr_mult
+else
+    active_target := entry_long ? target_price + atr_val * atr_mult * 2.0 : target_price - atr_val * atr_mult * 2.0
+    active_stop   := entry_long ? target_price - atr_val * atr_mult       : target_price + atr_val * atr_mult
+
+float  level_tgt = nz(active_target, entry_long ? entry_price + atr_val * atr_mult * 2.0 : entry_price - atr_val * atr_mult * 2.0)
+float  level_avg = entry_long ? entry_price - ob_range * 0.3 : entry_price + ob_range * 0.3
+float  level_stp = nz(active_stop,   entry_long ? entry_price - atr_val * atr_mult       : entry_price + atr_val * atr_mult)
+
+// Block 2: R/R validation
+bool   rr_invalid  = entry_long ? level_stp >= level_tgt : level_stp <= level_tgt
+bool   rr_negative = not rr_invalid and close > 0 and math.abs(close - level_stp) > math.abs(close - level_tgt)
+
+// Narrative strings
+
+float  cme_share = total_vol > 0 ? nz(cme_v) / total_vol * 100.0 : 0.0
+bool   cme_act   = cme_share > 20.0
+bool   bn_pos    = nz(bn_d) > 0
+
+// ANALYTICS — Spot vs Futures relationship
+string ref_line = not cme_active ? "Reference: Retail Spot (CME Offline).\n" : ""
+
+string flow_line = ""
+if is_fake_trend
+    flow_line := "Futures driving squeeze. Spot demand absent — imbalance not confirmed.\n"
+else if is_inst_accum
+    flow_line := "Institutional demand detected on Spot. Futures following Smart Money.\n"
+else if is_manip_perp
+    flow_line := "MM Trap: Futures pressure extreme, Spot is flat. High-risk imbalance.\n"
+else if is_strong_conf
+    flow_line := "Spot and Futures aligned. Confirmed institutional flow.\n"
+else if global_vfi_c > i_vfi_threshold
+    flow_line := "Cross-exchange: demand pressure dominant (Delta: " + f_fmt_delta(total_delta) + ").\n"
+else if global_vfi_c < -i_vfi_threshold
+    flow_line := "Cross-exchange: supply pressure dominant (Delta: " + f_fmt_delta(total_delta) + ").\n"
+else
+    flow_line := "Cross-exchange: balanced flow (Delta: " + f_fmt_delta(total_delta) + ").\n"
+
+string ob_line = ""
+if enable_ob
+    if ob_vs_pressure and pressure_dir < 0
+        ob_line := "OB: Support breach — institutional pressure overrides limit demand.\n"
+    else if ob_vs_pressure and pressure_dir > 0
+        ob_line := "OB: Resistance breach — institutional demand overrides sellers.\n"
+    else if ob_valid
+        string ob_tag = ob_strong ? "▲" : "▽"
+        ob_line := "OB " + ob_tag + ": " + (ob_is_bull ? "Bullish" : "Bearish") + " POI [" + str.tostring(ob_bot, format.mintick) + " – " + str.tostring(ob_top, format.mintick) + "].\n"
+    else
+        ob_line := "OB: No valid imbalance zones.\n"
+
+string stage_line = ""
+if enable_density
+    if density_status == "POST-CLIMAX"
+        stage_line := "Stage: Squeeze completed (Post-Climax).\n"
+    else if density_status == "MAGNET"
+        stage_line := "Stage: Magnet — stop hunt in progress (99%+).\n"
+    else if density_status == "CLIMAX / EXHAUSTION"
+        stage_line := "Stage: CLIMAX / EXHAUSTION — reversal probability critical.\n"
+    else if density_status == "TRAP"
+        stage_line := "Stage: Liquidity trap active.\n"
+    else if density_status == "BLOW-OFF"
+        stage_line := "Stage: Blow-off — high reversal probability.\n"
+    else if is_climax and global_vfi_c < 0
+        stage_line := "Stage: Selling climax (Panic).\n"
+    else if is_climax
+        stage_line := "Stage: Buying climax (Aggression).\n"
+    else if score > 80.0
+        stage_line := "Stage: Extreme impulse.\n"
+    else if score > 60.0
+        stage_line := "Stage: Distribution.\n"
+    else
+        stage_line := "Stage: Accumulation.\n"
+
+string mtf_line  = enable_momentum ? "MTF Sync: " + mtf_status + " | Confidence: " + str.tostring(math.round(score)) + "%.\n" : ""
+string spot_conf = spot_confirms ? "Spot confirms." : spot_manip ? "⚠ Spot contradicts futures." : ""
+string density_line = enable_density ? ("Density: VFI " + str.tostring(math.round(global_vfi_c)) + "% | " + density_status + " | " + spot_conf) : ""
+
+bool   no_modules    = not enable_ob and not enable_density and not enable_momentum
+string analysis_text = no_modules ? "NO DATA" : ref_line + flow_line + ob_line + stage_line + mtf_line + density_line
+
+// OUTCOME — Target + Rationale
+// VFI extreme + climax → blow-off/reversal bias
+bool   vfi_extreme         = math.abs(global_vfi_val) > 80.0
+bool   climax_active       = density_status == "CLIMAX / EXHAUSTION" or density_status == "CLIMAX"
+bool   is_blowoff_reversal = vfi_extreme and climax_active
+
+string tgt_rationale = ""
+if climax_active
+    tgt_rationale := "Mean Reversion (POC)"
+else if spot_manip
+    tgt_rationale := "Mean Reversion"
+else if density_status == "MAGNET"
+    tgt_rationale := "Magnet"
+else if density_status == "POST-CLIMAX"
+    tgt_rationale := "Post-Climax reversal"
+else if enable_ob and ob_valid
+    tgt_rationale := "High-Volume OB"
+else
+    tgt_rationale := "POC Zone"
+
+// Directional target: Long → nearest resistance ABOVE close; Short → nearest support BELOW close
+float dir_tgt_long  = ob_bear_valid and bear_bot > close ? bear_bot : poc_price > close ? poc_price : entry_price + atr_val * atr_mult * 2.0
+float dir_tgt_short = ob_bull_valid and bull_top < close ? bull_top : poc_price < close ? poc_price : entry_price - atr_val * atr_mult * 2.0
+// Climax priority: CLIMAX/EXHAUSTION status OR prob >= 0.90 → POC mean-reversion
+bool  climax_tgt_force = density_status == "CLIMAX / EXHAUSTION" or climax_vol_prob >= 0.90 or climax_delta_prob >= 0.90
+float level_tgt_final  = climax_tgt_force ? poc_price : entry_long ? dir_tgt_long : dir_tgt_short
+
+string why_line = "Rationale: " + tgt_rationale + " | CME " + str.tostring(math.round(cme_share)) + "% share | VFI " + str.tostring(math.round(global_vfi_c)) + "%."
+if climax_active
+    why_line := "Rationale: " + tgt_rationale + " | Climax Vol " + str.tostring(math.round(climax_vol_prob * 100.0)) + "% / Delta " + str.tostring(math.round(climax_delta_prob * 100.0)) + "%.\n"
+else if spot_manip
+    why_line := "Rationale: Futures imbalance not confirmed by Spot."
+string tgt_line      = (enable_ob and ob_valid) or enable_density ? "Focus Zone: " + str.tostring(level_tgt_final, format.mintick) + " | Avg: " + str.tostring(level_avg, format.mintick) + " | Stop: " + str.tostring(level_stp, format.mintick) + ".\n" : ""
+string vector_line = _ru ? "Вектор: Продолжение импульса" : "Bias: Momentum continuation."
+if no_modules
+    vector_line := _ru ? "ОЖИДАНИЕ АКТИВАЦИИ МОДУЛЕЙ" : "AWAITING MODULE ACTIVATION"
+else if rr_invalid
+    vector_line := _ru ? "Ошибка R/R: Сетап невалиден" : "R/R Error: Invalid setup."
+else if rr_negative
+    vector_line := _ru ? "Низкий R/R: Ждите лучшую зону" : "R/R Negative: Await better zone."
+else if is_blowoff_reversal
+    vector_line := _ru ? "Вектор: Кульминация / Разворот" : "Bias: Blow-off / Reversal."
+else if prob_bounce > prob_brk
+    vector_line := _ru ? "Вектор: Отскок от POI" : "Bias: Bounce from POI."
+string conclusion_text = no_modules ? (_ru ? "ОЖИДАНИЕ АКТИВАЦИИ МОДУЛЕЙ" : "AWAITING MODULE ACTIVATION") : why_line + tgt_line + vector_line
+
+string vfi_narrative = "Balanced market forces"
+if density_status == "POST-CLIMAX"
+    vfi_narrative := "Squeeze completed — Post-Climax"
+else if density_status == "MAGNET"
+    vfi_narrative := "Magnet: price drawn to level"
+else if density_status == "TRAP"
+    vfi_narrative := "Liquidity trap — elevated risk"
+else if density_status == "BLOW-OFF"
+    vfi_narrative := "Blow-off: high reversal probability"
+else if global_vfi_val > 10.0
+    vfi_narrative := "Extreme buyer pressure (Aggression)"
+else if global_vfi_val < -10.0
+    vfi_narrative := "Extreme seller pressure (Panic)"
+
+string t_pos = switch i_pos
+    "Top Left"     => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+string t_sz = switch i_sz
+    "Tiny"   => size.tiny
+    "Normal" => size.normal
+    "Large"  => size.large
+    => size.small
+
+bool   delta_div_bear = mtf_long_bias and total_delta < -200000000.0
+bool   delta_div_bull = not mtf_long_bias and total_delta > 200000000.0
+bool   delta_diverge  = delta_div_bear or delta_div_bull
+string direction_val  = mtf_long_bias ? (_ru ? "▲ Вектор: Лонг" : "▲ Bias Long") : (_ru ? "▼ Вектор: Шорт" : "▼ Bias Short")
+if delta_diverge
+    direction_val := delta_div_bear ? (_ru ? "⚠ ДИВЕРГЕНЦИЯ (Медвеж.)" : "⚠ DIVERGENCE (Bearish)") : (_ru ? "⚠ ДИВЕРГЕНЦИЯ (Бычья)" : "⚠ DIVERGENCE (Bullish)")
+else if pressure_dom
+    direction_val := pressure_dir > 0 ? (_ru ? "▲ Вектор: Лонг" : "▲ Long") : (_ru ? "▼ Вектор: Шорт" : "▼ Short")
+string _cbt         = _ru ? (combat_spot_wins ? "Поглощение" : "Спекулятивный драйв") : combat_result
+string pressure_val = _cbt + "  Synth: " + str.tostring(math.round(synthetic_spot)) + "% / Perp: " + str.tostring(math.round(perp_pressure)) + "%"
+bool   vol_rising         = total_vol > nz(total_vol[1])
+string global_vol_val     = (vol_rising ? "▲ " : "▼ ") + f_fmt_vol(total_vol)
+color  global_vol_c       = vol_rising ? color.teal : color.red
+float  spot_pct_norm      = 50.0 + synthetic_spot * 0.5
+float  perp_pct_norm      = 50.0 + perp_pressure  * 0.5
+string spot_status        = spot_pct_norm > 70.0 ? "INST. ACCUMULATION" : spot_pct_norm < 30.0 ? "RETAIL DISTRIBUTION" : "Neutral"
+string perp_status        = perp_pct_norm > 70.0 ? "DERIV. DOMINANCE"   : perp_pct_norm < 30.0 ? "LIQUIDATION RISK"    : "Neutral"
+string spot_sign          = synthetic_spot >= 0 ? "+" : ""
+string perp_sign          = perp_pressure  >= 0 ? "+" : ""
+string spot_pressure_val  = spot_status + "  |  " + spot_sign + str.tostring(math.round(synthetic_spot)) + "%"
+string perp_pressure_val  = perp_status + "  |  " + perp_sign + str.tostring(math.round(perp_pressure))  + "%"
+color  spot_c             = spot_pct_norm > 70.0 ? color.teal  : spot_pct_norm < 30.0 ? color.red    : color.gray
+color  perp_c             = perp_pct_norm > 70.0 ? color.orange : perp_pct_norm < 30.0 ? #FF4444     : color.gray
+string delta_val      = f_fmt_delta(total_delta)
+string ob_label = density_pct > 90.0 ? (_ru ? "Значимая структура" : "Strong Structural Zone") : density_pct > 80.0 ? (_ru ? "Уровень подтвержден" : "Confirmed Level") : (_ru ? "Структ Уровень" : "Structural Level")
+string bull_vol_str   = not na(bull_vol_nearest) and bull_vol_nearest > 0.0 ? "  " + f_fmt_vol(bull_vol_nearest) : ""
+string bear_vol_str   = not na(bear_vol_nearest) and bear_vol_nearest > 0.0 ? "  " + f_fmt_vol(bear_vol_nearest) : ""
+string support_val    = ob_bull_valid ? str.tostring(bull_bot, format.mintick) + " – " + str.tostring(bull_top, format.mintick) + bull_vol_str : str.tostring(level_stp, format.mintick)
+string resistance_val = ob_bear_valid ? str.tostring(bear_bot, format.mintick) + " – " + str.tostring(bear_top, format.mintick) + bear_vol_str : str.tostring(level_tgt, format.mintick)
+bool   in_bull_ob     = ob_bull_valid and close >= bull_bot and close <= bull_top
+bool   in_bear_ob     = ob_bear_valid and close >= bear_bot and close <= bear_top
+bool   ob_breakout    = rvol > 2.0 and ((ob_bull_valid and close > bull_top) or (ob_bear_valid and close < bear_bot))
+bool   price_rising   = close > close[1]
+bool   price_falling  = close < close[1]
+bool   narrow_range   = (high - low) < atr_val * 0.5
+string phase_val = density_status
+if density_status == "CLIMAX / EXHAUSTION" or density_status == "MAGNET" or density_status == "TRAP" or density_status == "POST-CLIMAX" or density_status == "BLOW-OFF"
+    phase_val := density_status
+else if in_bull_ob
+    phase_val := "ACCUMULATION"
+else if in_bear_ob
+    phase_val := "DISTRIBUTION"
+else if ob_breakout
+    phase_val := entry_long ? "MARKUP" : "MARKDOWN"
+else if combat_spot_wins and price_rising
+    phase_val := "INSTITUTIONAL MARKUP"
+else if not combat_spot_wins and price_falling
+    phase_val := "LIQUIDATION CASCADE"
+else if narrow_range
+    phase_val := "RE-ACCUMULATION"
+string _disp_mtf = _ru ? (mtf_status == "IGNITION" ? "ИМПУЛЬС (Ignition)" : mtf_status == "ACTIVE" ? "АКТИВЕН" : "Ожидание") : mtf_status
+string sync_val = _disp_mtf + "  " + str.tostring(mtf_agree) + (_ru ? "/4 ТФ  |  Мощь " : "/4 TF  |  Pwr ") + str.tostring(math.round(combined_power)) + "%"
+string manip_val = _ru ? (manip_status == "FAKE TREND" ? "ЛОЖНЫЙ ТРЕНД" : manip_status == "INST_ACCUM" ? "ИНСТ. АККУМУЛЯЦИЯ" : manip_status == "MM TRAP" ? "ЛОВУШКА ММ" : manip_status == "CONFIRMED" ? "ПОДТВЕРЖДЁН" : "Нейтрально") : manip_status
+string manip_risk_str = manip_status == "MM TRAP"    ? (_ru ? "КРИТИЧЕСКИЙ (Дисбаланс)"    : "CRITICAL (Extreme Imbalance)") :
+     manip_status == "FAKE TREND" ? (_ru ? "ВЫСОКИЙ (Дивергенция)"   : "HIGH (Divergence)")          :
+     manip_status == "INST_ACCUM" ? (_ru ? "СРЕДНИЙ (Поглощение)"    : "MEDIUM (Absorption)")        :
+     (_ru ? "НИЗКИЙ (Поток подтвержден)" : "LOW (Verified Flow)")
+color  manip_risk_c   = manip_status == "MM TRAP" ? #FF4444 : manip_status == "FAKE TREND" ? color.red : manip_status == "INST_ACCUM" ? color.yellow : color.teal
+string _disp_phase = not _ru ? phase_val :
+     phase_val == "CLIMAX / EXHAUSTION" ? "КЛАЙМАКС / ИСТОЩЕНИЕ" :
+     phase_val == "MAGNET"              ? "МАГНИТ" :
+     phase_val == "TRAP"                ? "ЛОВУШКА" :
+     phase_val == "POST-CLIMAX"         ? "ПОСТ-КЛАЙМАКС" :
+     phase_val == "BLOW-OFF"            ? "КУЛЬМИНАЦИЯ (B.O.)" :
+     phase_val == "CLIMAX"              ? "КЛАЙМАКС" :
+     phase_val == "ACTIVE"              ? "АКТИВЕН" :
+     phase_val == "OFF"                 ? "ОТКЛ" :
+     phase_val == "ACCUMULATION"        ? "АККУМУЛЯЦИЯ" :
+     phase_val == "DISTRIBUTION"        ? "ДИСТРИБУЦИЯ" :
+     phase_val == "MARKUP"              ? "НАЦЕНКА" :
+     phase_val == "MARKDOWN"            ? "УЦЕНКА" :
+     phase_val == "INSTITUTIONAL MARKUP"  ? "ИНСТ. НАЦЕНКА" :
+     phase_val == "LIQUIDATION CASCADE"   ? "КАСКАД ЛИКВИДАЦИЙ" :
+     phase_val == "RE-ACCUMULATION"       ? "РЕАККУМУЛЯЦИЯ" : phase_val
+float  tgt_range_pct  = i_mode == "Scalp" ? 0.005 : i_mode == "Intraday" ? 0.015 : 0.05
+float  ob_tgt_price   = entry_long ? (ob_bear_valid and math.abs(bear_bot - close) / close <= tgt_range_pct ? bear_bot : level_tgt) : (ob_bull_valid and math.abs(bull_top - close) / close <= tgt_range_pct ? bull_top : level_tgt)
+string outcome_target = str.tostring(level_tgt_final, format.mintick) + "  Avg: " + str.tostring(level_avg, format.mintick)
+float  confidence_pct = score
+
+color _c_bg     = i_light_mode ? color.rgb(240, 240, 240) : color.rgb(12,  12,  12)
+color _c_cell   = i_light_mode ? color.rgb(225, 225, 225) : color.rgb(15,  15,  15)
+color _c_header = i_light_mode ? color.rgb(200, 200, 200) : color.rgb(22,  22,  22)
+color _c_text   = i_light_mode ? color.rgb(20,  20,  20)  : color.white
+color _c_label  = i_light_mode ? color.rgb(90,  90,  90)  : color.gray
+color _c_bias   = i_light_mode ? color.rgb(255, 230, 230) : color.rgb(18,  10,  10)
+color _c_dbg_hdr = i_light_mode ? color.rgb(255, 255, 200) : color.rgb(20, 20, 10)
+
+f_fill_cell(_tbl, _row, _label, _val, _clr) =>
+    table.cell(_tbl, 0, _row, _label, text_color=_c_label, text_size=t_sz, text_halign=text.align_left,  bgcolor=_c_cell)
+    table.cell(_tbl, 1, _row, _val,   text_color=_clr,     text_size=t_sz, text_halign=text.align_right, bgcolor=_c_cell)
+
+var table main_tbl = table.new(t_pos, 2, 14, bgcolor=_c_bg, frame_width=1, frame_color=color.new(color.gray, 60), border_width=1, border_color=color.new(color.gray, 75))
+
+if i_show and barstate.islast
+    for r = 0 to 13
+        table.clear(main_tbl, 0, r)
+        table.clear(main_tbl, 1, r)
+
+    table.merge_cells(main_tbl, 0, 0, 1, 0)
+    table.cell(main_tbl, 0, 0, _ru ? "АНАЛИЗ ПОТОКА" : "FLOW ANALYSIS", text_color=_c_text, text_size=t_sz, text_halign=text.align_center, bgcolor=_c_header)
+
+    color dir_c  = delta_diverge ? color.orange : mtf_long_bias ? color.teal : color.red
+    color phase_c = color.white
+    if phase_val == "CLIMAX / EXHAUSTION"
+        phase_c := #FF4444
+    else if phase_val == "ACCUMULATION"
+        phase_c := color.teal
+    else if phase_val == "DISTRIBUTION"
+        phase_c := color.red
+    else if phase_val == "MARKUP" or phase_val == "MARKDOWN"
+        phase_c := color.orange
+    else if density_status == "MAGNET" or density_status == "TRAP"
+        phase_c := color.orange
+    else if density_status == "POST-CLIMAX" or density_status == "BLOW-OFF"
+        phase_c := #FF4444
+    color conf_c = color.gray
+    if climax_override
+        conf_c := confidence_pct < 50.0 ? color.red : color.orange
+    else if confidence_pct > 75.0
+        conf_c := color.teal
+    else if confidence_pct >= 50.0
+        conf_c := color.yellow
+    f_fill_cell(main_tbl, 1,  _ru ? "Конвергенция 4-х ТФ:"  : "4-TF CONVERGENCE:",   direction_val,     dir_c)
+    f_fill_cell(main_tbl, 2,  _ru ? "Общий Объем (USD):"   : "Global Volume:",      global_vol_val,    global_vol_c)
+    f_fill_cell(main_tbl, 3,  _ru ? "Глобальная Дельта:"    : "Global Delta:",       delta_val,         total_delta >= 0 ? color.teal : color.red)
+    f_fill_cell(main_tbl, 4,  _ru ? "Давление Спот:"         : "Spot Pressure:",      spot_pressure_val, spot_c)
+    f_fill_cell(main_tbl, 5,  _ru ? "Давление Перп:"         : "Perp Pressure:",      perp_pressure_val, perp_c)
+    f_fill_cell(main_tbl, 6,  _ru ? "Фаза Рынка:"            : "Market Phase:",       _disp_phase,       phase_c)
+    f_fill_cell(main_tbl, 7,  _ru ? "Риск Манипуляций:"     : "Manipulation Risk:",  manip_risk_str,    manip_risk_c)
+    f_fill_cell(main_tbl, 8,  _ru ? "Сопротивление:"        : "Resistance Zone:",    resistance_val,    color.new(i_bear_color, 0))
+    f_fill_cell(main_tbl, 9,  _ru ? "Поддержка:"             : "Support Zone:",       support_val,       color.new(i_bull_color, 0))
+
+    table.merge_cells(main_tbl, 0, 10, 1, 10)
+    table.cell(main_tbl, 0, 10, (_ru ? "РЕЗУЛЬТАТ" : "OUTCOME") + "  (" + i_mode + ")", text_color=_c_text, text_size=t_sz, text_halign=text.align_center, bgcolor=_c_header)
+
+    // Teal = target above current price (Long), Red = target below (Short or mean reversion)
+    color tgt_zone_c = level_tgt_final > close ? color.teal : #FF4444
+    table.cell(main_tbl, 0, 11, _ru ? "Целевая Зона:"        : "Target Zone:",      text_color=_c_label,   text_size=t_sz, text_halign=text.align_center, bgcolor=_c_cell)
+    table.cell(main_tbl, 1, 11, outcome_target,          text_color=tgt_zone_c, text_size=t_sz, text_halign=text.align_center, bgcolor=_c_cell)
+    table.cell(main_tbl, 0, 12, _ru ? "Уровень Уверенности:" : "Confidence Score:", text_color=_c_label,   text_size=t_sz, text_halign=text.align_center, bgcolor=_c_cell)
+    table.cell(main_tbl, 1, 12, str.tostring(math.round(confidence_pct)) + "%", text_color=conf_c, text_size=t_sz, text_halign=text.align_center, bgcolor=_c_cell)
+    bool   climax_entry_block = climax_vol_prob > 0.90 or climax_delta_prob > 0.90
+    string bias_row_val = climax_entry_block ? (_ru ? "⚠ ВХОД ЗАПРЕЩЁН: КЛАЙМАКС АКТИВЕН" : "⚠ ENTRY PROHIBITED: CLIMAX IN PROGRESS") : vector_line
+    color  bias_row_c   = climax_entry_block ? #FF4444 : prob_bounce > prob_brk ? color.teal : color.orange
+    table.merge_cells(main_tbl, 0, 13, 1, 13)
+    table.cell(main_tbl, 0, 13, bias_row_val, text_color=bias_row_c, text_size=t_sz, text_halign=text.align_center, bgcolor=_c_bias)
+
+// Debug table
+
+var table dbg = table.new(position.bottom_left, 2, 21, bgcolor=_c_bg, frame_width=2, frame_color=color.new(color.gray, 50))
+
+if show_debug and barstate.islast
+    for r = 0 to 20
+        table.clear(dbg, 0, r)
+        table.clear(dbg, 1, r)
+    table.merge_cells(dbg, 0, 0, 1, 0)
+    table.cell(dbg, 0, 0, _ru ? "ОТЛАДКА — Сырые данные" : "DEBUG — Raw Data", text_color=i_light_mode ? color.rgb(120, 100, 0) : color.yellow, text_size=size.normal, text_halign=text.align_center, bgcolor=_c_dbg_hdr)
+    table.cell(dbg, 0, 1, _ru ? "Общая Δ (USD)"     : "Total Δ (USD)",      text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 1, f_fmt_delta(total_delta), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 2, "CME Δ",           text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 2, f_fmt_delta(nz(cme_d)), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 3, _ru ? "BN Спот Δ"      : "BN Spot Δ",       text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 3, f_fmt_delta(nz(bn_d)), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 4, _ru ? "BN Фьюч USD Δ"  : "BN Perp USD Δ",   text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 4, f_fmt_delta(nz(bp_d)), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 5, _ru ? "BY Фьюч Δ"      : "BY Perp Δ",       text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 5, f_fmt_delta(nz(byp_d)), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 6, _ru ? "OKX Фьюч Δ"     : "OKX Perp Δ",      text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 6, f_fmt_delta(okp_dn), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 7, _ru ? "CME Давл%"      : "CME Prs%",        text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 7, str.tostring(math.round(cme_pressure)) + "%", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 8, _ru ? "Фьюч Давл%"     : "Perp Prs%",       text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 8, str.tostring(math.round(perp_pressure)) + "%", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 9, _ru ? "Манипуляция"       : "Manip",           text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    color manip_col = manip_status == "FAKE TREND" or manip_status == "MM TRAP" ? color.red : manip_status == "INST_ACCUM" ? color.lime : manip_status == "CONFIRMED" ? color.teal : _c_text
+    table.cell(dbg, 1, 9, manip_status, text_color=manip_col, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 10, _ru ? "Уровень Верх"       : "Zone Top",         text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 10, ob_valid ? str.tostring(ob_top, format.mintick) : "n/a", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 11, _ru ? "Уровень Низ"        : "Zone Bot",         text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 11, ob_valid ? str.tostring(ob_bot, format.mintick) : "n/a", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 12, _ru ? "Уверенность"     : "Confidence",     text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 12, str.tostring(math.round(dp_score)) + "%", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 13, _ru ? "Плотность"        : "Density",        text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 13, str.tostring(math.round(density_pct)) + "% | " + (_ru ? _disp_phase : density_status), text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 14, _ru ? "Режим Спот"       : "Spot Mode",       text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 14, spot_ref_mode, text_color=cme_active ? color.teal : color.orange, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 15, _ru ? "Синт Спот"      : "Synth Spot",      text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 15, str.tostring(math.round(math.abs(synthetic_spot))) + "%", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 16, _ru ? "Базис Фьюч"      : "Perp Basis",      text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 16, str.tostring(math.round(math.abs(perp_pressure))) + "%", text_color=_c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 17, _ru ? "Сов Мощность"  : "Combined Power",  text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 17, str.tostring(math.round(combined_power)) + "%", text_color=agg_ignition ? color.lime : agg_active ? color.teal : _c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 18, _ru ? "Клаймакс Об%" : "Climax Vol Prob", text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 18, str.tostring(math.round(climax_vol_prob * 100.0)) + "%", text_color=climax_vol_prob >= 0.9 ? color.red : _c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 19, _ru ? "Клаймакс Δ%" : "Climax Dlt Prob", text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 19, str.tostring(math.round(climax_delta_prob * 100.0)) + "%", text_color=climax_delta_prob >= 0.95 ? color.red : _c_text, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 0, 20, _ru ? "Дом% (ALMA)"    : "Dom% (ALMA)",     text_color=_c_label, text_size=size.normal, bgcolor=_c_cell)
+    table.cell(dbg, 1, 20, str.tostring(math.round(dom_pct_raw)) + "%", text_color=dom_pct_raw >= 0 ? color.teal : #FF4444, text_size=size.normal, bgcolor=_c_cell)
+
+// OB visual overlay
+
+var array<box> bull_boxes = array.new<box>()
+var array<box> bear_boxes = array.new<box>()
+
+if enable_ob and barstate.islast
+    for b in bull_boxes
+        box.delete(b)
+    array.clear(bull_boxes)
+    for b in bear_boxes
+        box.delete(b)
+    array.clear(bear_boxes)
+
+    int draw_n_bull = math.min(array.size(bull_ob_top), 2)
+    if draw_n_bull > 0
+        for i = 0 to draw_n_bull - 1
+            string bull_lbl = "Support Zone\n" + str.tostring(array.get(bull_ob_bot, i), format.mintick) + " – " + str.tostring(array.get(bull_ob_top, i), format.mintick)
+            array.push(bull_boxes, box.new(
+                 array.get(bull_ob_bar, i), array.get(bull_ob_top, i),
+                 bar_index + 10,            array.get(bull_ob_bot, i),
+                 border_color= i_ob_border ? color.new(i_bull_color, 30) : color.new(i_bull_color, 100),
+                 bgcolor=color.new(i_bull_color, i_bull_transp),
+                 border_width=1, text=bull_lbl, text_color=color.new(i_bull_color, 20), text_size=size.tiny,
+                 text_halign=text.align_center, text_valign=text.align_center))
+
+    int draw_n_bear = math.min(array.size(bear_ob_top), 2)
+    if draw_n_bear > 0
+        for i = 0 to draw_n_bear - 1
+            string bear_lbl = "Resistance Zone\n" + str.tostring(array.get(bear_ob_bot, i), format.mintick) + " – " + str.tostring(array.get(bear_ob_top, i), format.mintick)
+            array.push(bear_boxes, box.new(
+                 array.get(bear_ob_bar, i), array.get(bear_ob_top, i),
+                 bar_index + 10,            array.get(bear_ob_bot, i),
+                 border_color= i_ob_border ? color.new(i_bear_color, 30) : color.new(i_bear_color, 100),
+                 bgcolor=color.new(i_bear_color, i_bear_transp),
+                 border_width=1, text=bear_lbl, text_color=color.new(i_bear_color, 20), text_size=size.tiny,
+                 text_halign=text.align_center, text_valign=text.align_center))
+
+// Alerts
+
+bool _alert_climax        = climax_vol_prob > 0.95 or climax_delta_prob > 0.95
+bool _alert_absorption    = math.abs(total_delta) > 500000000.0 and manip_status == "CONFIRMED"
+bool _alert_poi           = (not na(ph_vol) or not na(pl_vol)) and density_pct > 90.0
+bool _alert_ignition      = mtf_agree == 4
+bool _alert_mtf_sync      = ta.change(mtf_agree) != 0
+bool _alert_outcome_ready = ta.crossover(confidence_pct, 70.0) and not na(level_tgt_final)
+
+string _ap = str.tostring(close, format.mintick)
+string _ob_type = ob_is_bull ? (_ru ? "Зона Поддержки" : "Support Zone") : (_ru ? "Зона Сопротивления" : "Resistance Zone")
+
+if _alert_ignition and barstate.isconfirmed
+    alert(_ru ?
+         "⚡ [" + syminfo.ticker + "] MTF СИНХРО: " + str.tostring(mtf_agree) + "/4. Вектор: " + direction_val + ". Статус: " + sync_val + ". Цена: " + _ap + ". Рыночный поток полностью согласован." :
+         "⚡ [" + syminfo.ticker + "] MTF SYNC: " + str.tostring(mtf_agree) + "/4. Direction: " + direction_val + ". Status: " + sync_val + ". Price: " + _ap + ". Market flow is fully aligned.",
+         alert.freq_once_per_bar_close)
+
+if _alert_mtf_sync and barstate.isconfirmed
+    alert(_ru ?
+         "🔄 [" + syminfo.ticker + "] ИЗМЕНЕНИЕ MTF: " + str.tostring(mtf_agree) + "/4 ТФ согласовано. Вектор: " + direction_val + ". Цена: " + _ap + "." :
+         "🔄 [" + syminfo.ticker + "] MTF ALIGNMENT CHANGE: " + str.tostring(mtf_agree) + "/4 TF aligned. Direction: " + direction_val + ". Price: " + _ap + ".",
+         alert.freq_once_per_bar_close)
+
+if _alert_outcome_ready and barstate.isconfirmed
+    alert(_ru ?
+         "🎯 [" + syminfo.ticker + "] ОБНОВЛЕНИЕ СТРАТЕГИИ: Фаза: " + _disp_phase + ". Целевая Зона: " + outcome_target + ". Уверенность: " + str.tostring(math.round(confidence_pct)) + "%. Структурный Уровень: " + _ob_type + " @ " + _ap + "." :
+         "🎯 [" + syminfo.ticker + "] STRATEGY UPDATE: Phase: " + phase_val + ". Target Zone: " + outcome_target + ". Confidence: " + str.tostring(math.round(confidence_pct)) + "%. Structural Level: " + _ob_type + " @ " + _ap + ".",
+         alert.freq_once_per_bar_close)
+
+alertcondition(_alert_climax,
+     title   = "E6:N — Climax / Exhaustion",
+     message = "FLOW ANALYSIS — CLIMAX/EXHAUSTION on {{ticker}} @ {{close}}. Market phase critical. Reversal probability elevated. Cease trend following.")
+
+alertcondition(_alert_absorption,
+     title   = "E6:N — Institutional Accumulation",
+     message = "FLOW ANALYSIS — INSTITUTIONAL ACCUMULATION on {{ticker}} @ {{close}}. Delta divergence confirmed. Smart money absorbing retail liquidity.")
+
+alertcondition(_alert_poi,
+     title   = "E6:N — Structural Zone Formed",
+     message = "FLOW ANALYSIS — STRUCTURAL ZONE on {{ticker}} @ {{close}}. Density > 90%. Verify Resistance / Support zone in panel.")
+
+alertcondition(_alert_ignition,
+     title   = "E6:N — 4-TF Convergence: Ignition",
+     message = "FLOW ANALYSIS — 4-TF CONVERGENCE: IGNITION on {{ticker}} @ {{close}}. All 4 timeframes synchronized. Confirm direction and market phase in analytics panel.")
+
+alertcondition(_alert_mtf_sync,
+     title   = "E6:N — 4-TF Convergence Change",
+     message = "FLOW ANALYSIS — 4-TF CONVERGENCE CHANGE on {{ticker}} @ {{close}}. Sync count updated. Check direction and power in analytics panel.")
+
+alertcondition(_alert_outcome_ready,
+     title   = "E6:N — Setup Ready",
+     message = "FLOW ANALYSIS — OUTCOME READY on {{ticker}} @ {{close}}. Confidence crossed 70%. Verify target zone and market phase in panel.")
+
+alertcondition(_alert_climax or _alert_absorption or _alert_poi or _alert_ignition,
+     title   = "E6:N — Any Signal",
+     message = "FLOW ANALYSIS — SIGNAL on {{ticker}} @ {{close}}. Check: Climax / Institutional Accumulation / Structural Zone / 4-TF Ignition.")
+

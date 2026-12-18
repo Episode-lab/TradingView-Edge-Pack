@@ -1,0 +1,155 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Dev0880 / Episode Lab
+//@version=6
+indicator("E1R", "E1R", overlay = true)
+
+// =============================================================================
+// USER INPUTS
+// =============================================================================
+var g_settings = "Signal Settings"
+i_smoothing   = input.string("ALMA", "Signal Smoothing", options = ["SMA", "ALMA"], group = g_settings)
+
+var g_alma = "ALMA Settings"
+i_alma_offset = input.float(0.85, "ALMA Offset", minval = 0.0, maxval = 1.0, step = 0.01, group = g_alma)
+i_alma_sigma  = input.float(6.0, "ALMA Sigma", minval = 0.1, step = 0.1, group = g_alma)
+
+var g_alerts = "Alert Settings"
+i_alert_side     = input.string("BUY+SELL", "Alert Direction", options = ["BUY", "SELL", "BUY+SELL"], group = g_alerts)
+i_alert_dynamic  = input.bool(true, "Use Dynamic alert() Calls", group = g_alerts)
+i_alert_format   = input.string("Text", "Alert Message Format", options = ["Text", "JSON"], group = g_alerts)
+i_alert_timezone = input.string("Exchange", "Alert Time Zone", options = ["Exchange", "UTC", "Europe/Kyiv", "Europe/London", "America/New_York"], group = g_alerts)
+
+// =============================================================================
+// BASE MOMENTUM OSCILLATOR (o_o)
+// Donchian + SMA normalized price with Linear Regression
+// =============================================================================
+int len = 20
+
+// Step 1: Donchian Channel
+float hi20 = ta.highest(high, len)
+float lo20 = ta.lowest(low, len)
+
+// Step 2: Donchian midline
+float mid_donchian = math.avg(hi20, lo20)
+
+// Step 3: SMA of hl2
+float sma20 = ta.sma(hl2, len)
+
+// Step 4: Mean value (average of midline and SMA)
+float mean_val = math.avg(mid_donchian, sma20)
+
+// Step 5: Synthetic range (max of Donchian range and true range components)
+float range_val = math.max(hi20 - lo20, math.max(math.abs(hi20 - close[1]), math.abs(lo20 - close[1])))
+
+// Step 6: Protect against division by zero
+float safe_range = range_val > 0 ? range_val : 1.0
+
+// Step 7: Normalized price
+float norm_price = ((close - mean_val) / safe_range) * 100.0
+
+// Step 8: Final oscillator via Linear Regression
+float o_o = ta.linreg(norm_price, len, 0)
+
+// =============================================================================
+// DIRECTIONAL FLUX FILTER (v_o)
+// RMA-smoothed directional momentum ratio
+// =============================================================================
+int df_len = 30
+
+// Step 1: True Range RMA
+float tr_rma = ta.rma(ta.tr(true), df_len)
+
+// Step 2: Protect against division by zero
+float safe_tr = tr_rma > 0 ? tr_rma : 1.0
+
+// Step 3: Upward and downward changes
+float up_change = math.max(high - high[1], 0.0)
+float dn_change = math.max(low[1] - low, 0.0)
+
+// Step 4: RMA of directional changes normalized by TR
+float up_rma = ta.rma(up_change, df_len) / safe_tr
+float dn_rma = ta.rma(dn_change, df_len) / safe_tr
+
+// Step 5: Calculate denominator
+float denom = up_rma + dn_rma
+
+// Step 6: Protect against division by zero
+float safe_denom = denom > 0 ? denom : 1.0
+
+// Step 7: Raw flux
+float flux_raw = (up_rma - dn_rma) / safe_denom
+
+// Step 8: Final filter (smooth with half length)
+float v_o = ta.rma(flux_raw, 15) * 100.0
+
+// =============================================================================
+// SIGNAL LINE (o_s) - Smoothing Toggle
+// =============================================================================
+int sig_len = 3
+
+float o_s = i_smoothing == "SMA" ? 
+     ta.sma(o_o, sig_len) : 
+     ta.alma(o_o, sig_len, i_alma_offset, i_alma_sigma)
+
+// =============================================================================
+// SIGNAL GENERATION CONDITIONS
+// =============================================================================
+// Buy: crossover(o_o, o_s) AND o_o < -40 AND v_o < 0
+bool sig_buy = ta.crossover(o_o, o_s) and o_o < -40.0 and v_o < 0.0
+
+// Sell: crossunder(o_o, o_s) AND o_o > 40 AND v_o > 0
+bool sig_sell = ta.crossunder(o_o, o_s) and o_o > 40.0 and v_o > 0.0
+
+bool buy_confirmed = sig_buy and barstate.isconfirmed
+bool sell_confirmed = sig_sell and barstate.isconfirmed
+
+bool allow_buy = i_alert_side == "BUY" or i_alert_side == "BUY+SELL"
+bool allow_sell = i_alert_side == "SELL" or i_alert_side == "BUY+SELL"
+bool alert_buy = allow_buy and buy_confirmed
+bool alert_sell = allow_sell and sell_confirmed
+bool alert_text = i_alert_format == "Text"
+string alert_timezone = i_alert_timezone == "Exchange" ? syminfo.timezone : i_alert_timezone
+string alert_time = str.format_time(time_close, "HH:mm", alert_timezone)
+
+string buy_json_message = "{\"script\":\"E1R\",\"signal\":\"BUY\",\"ticker\":\"" + syminfo.ticker + "\",\"exchange\":\"" + syminfo.prefix + "\",\"timeframe\":\"" + timeframe.period + "\",\"time\":\"" + alert_time + "\",\"timezone\":\"" + alert_timezone + "\",\"price\":" + str.tostring(close, format.mintick) + ",\"oscillator\":" + str.tostring(o_o, "#.##") + ",\"signal_line\":" + str.tostring(o_s, "#.##") + ",\"flux\":" + str.tostring(v_o, "#.##") + "}"
+string sell_json_message = "{\"script\":\"E1R\",\"signal\":\"SELL\",\"ticker\":\"" + syminfo.ticker + "\",\"exchange\":\"" + syminfo.prefix + "\",\"timeframe\":\"" + timeframe.period + "\",\"time\":\"" + alert_time + "\",\"timezone\":\"" + alert_timezone + "\",\"price\":" + str.tostring(close, format.mintick) + ",\"oscillator\":" + str.tostring(o_o, "#.##") + ",\"signal_line\":" + str.tostring(o_s, "#.##") + ",\"flux\":" + str.tostring(v_o, "#.##") + "}"
+
+string buy_text_message = "📊 E1R Signal\n\n🟢 BUY setup\n\nSymbol: " + syminfo.prefix + ":" + syminfo.ticker + "\nTimeframe: " + timeframe.period + "\nTime: " + alert_time + " (" + alert_timezone + ")\nPrice: " + str.tostring(close, format.mintick) + "\n\nOscillator: " + str.tostring(o_o, "#.##") + "\nSignal line: " + str.tostring(o_s, "#.##") + "\nFlux: " + str.tostring(v_o, "#.##") + "\n\nSignal confirmed on closed bar."
+string sell_text_message = "📊 E1R Signal\n\n🔴 SELL setup\n\nSymbol: " + syminfo.prefix + ":" + syminfo.ticker + "\nTimeframe: " + timeframe.period + "\nTime: " + alert_time + " (" + alert_timezone + ")\nPrice: " + str.tostring(close, format.mintick) + "\n\nOscillator: " + str.tostring(o_o, "#.##") + "\nSignal line: " + str.tostring(o_s, "#.##") + "\nFlux: " + str.tostring(v_o, "#.##") + "\n\nSignal confirmed on closed bar."
+
+if i_alert_dynamic and alert_buy
+    alert(
+         alert_text ? buy_text_message : buy_json_message,
+         alert.freq_once_per_bar_close
+         )
+
+if i_alert_dynamic and alert_sell
+    alert(
+         alert_text ? sell_text_message : sell_json_message,
+         alert.freq_once_per_bar_close
+         )
+
+// =============================================================================
+// VISUALIZATION - Labels on Confirmed Bars Only
+// =============================================================================
+if buy_confirmed
+    label.new(
+         bar_index,
+         low,
+         str.tostring(close, format.mintick),
+         style     = label.style_label_up,
+         color     = color.new(#40E0D0, 0),
+         textcolor = color.white,
+         yloc      = yloc.belowbar
+         )
+
+if sell_confirmed
+    label.new(
+         bar_index,
+         high,
+         str.tostring(close, format.mintick),
+         style     = label.style_label_down,
+         color     = color.new(#FF1493, 0),
+         textcolor = color.white,
+         yloc      = yloc.abovebar
+         )

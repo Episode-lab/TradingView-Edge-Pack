@@ -1,0 +1,189 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Dev0880 / Episode Lab
+//@version=6
+indicator("Episode 2: Statistical Density", shorttitle="E2A", overlay=false)
+
+// High-precision Error Functions (2e-16) for CDF computation
+// and Rescaled Range (R/S) fractal memory estimation.
+import liquid-trader/ErrorFunctions/3 as err
+
+// --- Core Parameters ---
+var GRP_CORE    = "Quantitative Core"
+i_volLookback   = input.int(500, "Core Lookback", group=GRP_CORE, minval=50, tooltip="Defines the rolling window size for calculating the moving average and standard deviation of logarithmic volume and range.")
+i_baseProb      = input.float(90.0, "Base Probability Threshold", group=GRP_CORE, minval=50.0, maxval=99.9, tooltip="Sets the static baseline percentile for cumulative distribution function (CDF) evaluations.")
+i_dynMult       = input.float(2.5, "Kurtosis Sensitivity", group=GRP_CORE, minval=0.0, maxval=10.0, tooltip="A scalar multiplier applied to the calculated sample kurtosis to dynamically adjust the upper probability threshold.")
+i_hurstLen      = input.int(100, "Hurst Lookback", group=GRP_CORE, minval=20, tooltip="Specifies the number of observations used to estimate the Rescaled Range (R/S) for the Hurst Exponent calculation.")
+i_bodyRatio     = input.float(0.4, "Structural Ratio", group=GRP_CORE, minval=0.1, maxval=1.0, tooltip="The minimum required ratio of the open-close body relative to the high-low range to classify a structural expansion.")
+
+var GRP_UI      = "Analytical Matrix Interface"
+i_filterLowDensity = input.bool(true, "Filter Low-Density Data", group=GRP_UI, tooltip="Toggles the rendering of visual elements during periods where volume probability falls below the baseline threshold.")
+i_showDash      = input.bool(true, "Display Analytics", group=GRP_UI, tooltip="Enables the rendering of the statistical matrix table on the chart.")
+i_matrixPos     = input.string("bottom_right", "Matrix Position", options=["top_left", "top_center", "top_right", "middle_left", "middle_center", "middle_right", "bottom_left", "bottom_center", "bottom_right"], group=GRP_UI, tooltip="Anchors the analytics dashboard to the specified sector of the chart pane.")
+i_textScale     = input.string("Small", "Text Scale", options=["Auto", "Tiny", "Small", "Normal", "Large"], group=GRP_UI, tooltip="Sets the predefined rendering size for the text inside the analytics matrix.")
+
+var GRP_TELEMETRY = "Routing & Telemetry"
+i_telemetryFormat = input.string("JSON Payload", "Output Format", options=["Standard Text", "JSON Payload"], group=GRP_TELEMETRY, tooltip="Selects the data structure for triggered alerts. 'JSON Payload' provides a standardized key-value output suitable for automated webhook parsing.")
+
+var GRP_COLORS  = "Visual States"
+i_c_expansionUp = input.color(color.new(#00ff88, 20), "Expansion Up", group=GRP_COLORS, tooltip="Color assignment for positive structural expansion states.")
+i_c_expansionDown = input.color(color.new(#ff3366, 20), "Expansion Down", group=GRP_COLORS, tooltip="Color assignment for negative structural expansion states.")
+i_c_absorption  = input.color(color.new(#ff9933, 30), "Absorption", group=GRP_COLORS, tooltip="Color assignment for volume outliers lacking structural expansion.")
+i_c_lowVol      = input.color(color.new(color.gray, 85), "Low Volume", group=GRP_COLORS, tooltip="Color assignment for sub-threshold probability states.")
+
+var GRP_DTS     = "Dynamic Trend Slope"
+i_showDTS       = input.bool(true, "Show DTS Line", group=GRP_DTS, tooltip="Enables the Composite Anomaly Index (CAI) trend slope line in a separate pane.")
+i_dtsSmooth     = input.int(14, "DTS Smoothing Period", group=GRP_DTS, minval=2, maxval=100, tooltip="EMA smoothing length applied to the raw CAI signal before plotting.")
+i_dtsWidth      = input.int(2, "DTS Line Width", group=GRP_DTS, minval=1, maxval=5, tooltip="Rendering width for the DTS plot line.")
+
+// --- Quantitative Functions ---
+
+//@description Computes Hurst Exponent via Rescaled Range (R/S) analysis on log-returns.
+//@param src Source price series.
+//@param len Lookback window for R/S computation.
+//@returns float H exponent in [0, 1]. H > 0.5 indicates persistence, H < 0.5 indicates anti-persistence.
+f_calc_hurst(float src, int len) =>
+    float log_ret = math.log(src / src[1])
+    float avg_ret = ta.sma(log_ret, len)
+    float accum = 0.0, max_acc = 0.0, min_acc = 0.0
+    for i = 0 to len - 1
+        accum += log_ret[i] - avg_ret
+        max_acc := math.max(max_acc, accum)
+        min_acc := math.min(min_acc, accum)
+    float r_range = max_acc - min_acc
+    float s_dev = ta.stdev(log_ret, len)
+    s_dev > 0 and r_range > 0 ? math.log(r_range / s_dev) / math.log(len) : 0.5
+
+//@description Single-pass computation of third (skewness) and fourth (excess kurtosis) standardized moments.
+//@param src Log-transformed source series.
+//@param len Sample window length.
+//@returns [float skewness, float excess_kurtosis]
+f_calc_moments(float src, int len) =>
+    float avg = ta.sma(src, len)
+    float d2_sum = 0.0, d3_sum = 0.0, d4_sum = 0.0
+    for i = 0 to len - 1
+        float diff = src[i] - avg
+        float d2 = diff * diff
+        d2_sum += d2
+        d3_sum += d2 * diff
+        d4_sum += d2 * d2
+    float stdev = math.sqrt(d2_sum / len)
+    float skew = d3_sum / (len * math.pow(stdev, 3))
+    float kurt = d4_sum / (len * math.pow(stdev, 4)) - 3
+    [skew, kurt]
+
+//@description Estimates cumulative probability under fitted lognormal distribution via standard normal CDF.
+//@param src Raw observed value (volume or range).
+//@param len Lookback window for mu/sigma estimation.
+//@returns float Percentile [0, 100] from standard normal CDF.
+f_calc_ln_prob(float src, int len) =>
+    float log_src = math.log(math.max(src, syminfo.mintick))
+    float mu = ta.sma(log_src, len)
+    float sigma = ta.stdev(log_src, len)
+    float z = sigma > 0 ? (log_src - mu) / sigma : 0.0
+    err.cdf(z) * 100.0
+
+// --- Statistical Processing ---
+
+vol_prob = f_calc_ln_prob(volume, i_volLookback)
+rng_prob = f_calc_ln_prob(high - low, i_volLookback)
+h_index  = f_calc_hurst(close, i_hurstLen)
+[m_skew, m_kurt] = f_calc_moments(math.log(volume), i_volLookback)
+
+// Adaptive threshold: base probability shifted by excess kurtosis
+float dyn_threshold = math.min(99.9, i_baseProb + (m_kurt * i_dynMult))
+
+// Outlier classification
+bool isVolOutlier = vol_prob >= dyn_threshold
+bool isRngOutlier = rng_prob >= dyn_threshold
+bool isStructural  = (math.abs(close - open) / (high - low)) >= i_bodyRatio
+
+bool isLowVolume  = vol_prob < i_baseProb
+bool isExpansion  = isVolOutlier and isRngOutlier and isStructural
+bool isAbsorption = isVolOutlier and not isExpansion
+
+// --- Dynamic Trend Slope (DTS) Signal ---
+float dts_raw = (vol_prob + rng_prob) / 2.0
+float dts_val = ta.ema(dts_raw, i_dtsSmooth)
+
+// --- Telemetry Payload Constructor ---
+f_build_telemetry(string state_label, float v_prob, float r_prob, float h_idx, float kurt) =>
+    string output = ""
+    if i_telemetryFormat == "JSON Payload"
+        output := '{"symbol":"' + syminfo.tickerid + '","timestamp":' + str.tostring(time) + ',"price":' + str.tostring(close, "#.##") + ',"state":"' + state_label + '","hurst_exponent":' + str.tostring(h_idx, "#.###") + ',"kurtosis":' + str.tostring(kurt, "#.###") + ',"vol_probability":' + str.tostring(v_prob, "#.##") + '}'
+    else
+        output := syminfo.tickerid + " | State: " + state_label + " | Price: " + str.tostring(close, "#.##") + " | Hurst: " + str.tostring(h_idx, "#.###") + " | Kurtosis: " + str.tostring(kurt, "#.###") + " | Vol Prob: " + str.tostring(v_prob, "#.##") + "%"
+    output
+
+// --- Text Scale Evaluation ---
+string _tSize = switch i_textScale
+    "Auto"   => size.auto
+    "Tiny"   => size.tiny
+    "Small"  => size.small
+    "Normal" => size.normal
+    "Large"  => size.large
+    => size.small
+
+// --- Visual Engine ---
+
+color barColorFinal = na
+if isLowVolume
+    barColorFinal := i_filterLowDensity ? i_c_lowVol : na
+else if isExpansion
+    barColorFinal := close >= open ? i_c_expansionUp : i_c_expansionDown
+else if isAbsorption
+    barColorFinal := i_c_absorption
+
+barcolor(barColorFinal, title="Anomaly State Color")
+
+// --- UI Engine: Analytical Matrix Renderer ---
+
+var table dashboard = i_showDash ? table.new(i_matrixPos, 2, 5, bgcolor=color.new(color.black, 85), border_width=1, border_color=color.new(color.gray, 50)) : na
+
+if i_showDash and barstate.islast
+    var string[] labels = array.from("Metric", "Value", "Density", "Threshold", "Hurst (H)", "Kurtosis")
+    color st_color = isLowVolume ? color.gray : isExpansion ? (close >= open ? i_c_expansionUp : i_c_expansionDown) : i_c_absorption
+    
+    // Header
+    table.cell(dashboard, 0, 0, labels.get(0), text_color=color.gray, bgcolor=color.new(color.blue, 80), text_size=_tSize)
+    table.cell(dashboard, 1, 0, labels.get(1), text_color=color.gray, bgcolor=color.new(color.blue, 80), text_size=_tSize)
+    
+    // Rows
+    table.cell(dashboard, 0, 1, labels.get(2), text_color=color.white, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    table.cell(dashboard, 1, 1, str.tostring(vol_prob, "#.##") + "%", text_color=vol_prob >= dyn_threshold ? color.yellow : color.silver, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    
+    table.cell(dashboard, 0, 2, labels.get(3), text_color=color.white, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    table.cell(dashboard, 1, 2, str.tostring(dyn_threshold, "#.##") + "%", text_color=color.aqua, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    
+    table.cell(dashboard, 0, 3, labels.get(4), text_color=color.white, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    table.cell(dashboard, 1, 3, str.tostring(h_index, "#.###"), text_color=h_index > 0.5 ? color.lime : color.orange, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    
+    table.cell(dashboard, 0, 4, labels.get(5), text_color=color.white, bgcolor=color.new(st_color, 80), text_size=_tSize)
+    table.cell(dashboard, 1, 4, str.tostring(m_kurt, "#.###"), text_color=color.silver, bgcolor=color.new(st_color, 80), text_size=_tSize)
+
+// --- Dynamic Trend Slope (DTS) ---
+
+color dtsColor = color.new(color.gray, 60)
+if isExpansion
+    dtsColor := close >= open ? i_c_expansionUp : i_c_expansionDown
+else if isAbsorption
+    dtsColor := i_c_absorption
+else if dts_val >= i_baseProb
+    dtsColor := color.new(#00ff88, 40)
+
+plot(i_showDTS ? dts_val : na, "DTS", color=dtsColor, linewidth=i_dtsWidth)
+plot(i_showDTS ? dyn_threshold : na, "Threshold", color=color.red, linewidth=1)
+plot(i_showDTS ? i_baseProb : na, "Base", color=color.new(color.gray, 50), linewidth=1)
+
+// --- Telemetry Routing Engine ---
+
+// Static conditions for TradingView Alert UI menu
+alertcondition(isExpansion and not isExpansion[1], "Expansion Detected", "E1: Statistical Expansion Anomaly")
+alertcondition(isAbsorption and not isAbsorption[1], "Absorption Detected", "E1: Structural Absorption Anomaly")
+alertcondition((isExpansion and not isExpansion[1]) or (isAbsorption and not isAbsorption[1]), "Any Anomaly", "E1: Anomaly State Transition")
+
+// Dynamic telemetry payloads (select "Any alert() function call" in Alert UI)
+if isExpansion and not isExpansion[1]
+    alert(f_build_telemetry(close >= open ? "Expansion_Long" : "Expansion_Short", vol_prob, rng_prob, h_index, m_kurt), alert.freq_once_per_bar_close)
+
+if isAbsorption and not isAbsorption[1]
+    alert(f_build_telemetry("Structural_Absorption", vol_prob, rng_prob, h_index, m_kurt), alert.freq_once_per_bar_close)

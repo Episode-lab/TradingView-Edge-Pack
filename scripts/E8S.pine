@@ -1,0 +1,649 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Dev0880 / Episode Lab
+//@version=6
+indicator("Episode 8 Setup", "E8S", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=200, max_bars_back=5000)
+
+// =============================================================================
+// E8S: Episode 8 Setup
+// Zone-break/retest indicator with simulated trade-plan statistics.
+// =============================================================================
+
+// ── Groups ───────────────────────────────────────────────────────────────────
+var string GRP_CORE = "Основное / Core"
+var string GRP_ZONE = "Зоны / Zone Engine"
+var string GRP_SIGNAL = "Фильтры сигнала / Signal Filters"
+var string GRP_RISK = "План сделки / Trade Plan"
+var string GRP_VIS = "Визуализация / Visuals"
+var string GRP_ALERT = "Алерты / Alerts"
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+i_lang = input.string("en", "Язык интерфейса / Interface Language", options=["ru", "en"], group=GRP_CORE, tooltip="RU: Переключает язык дашборда, меток и текстовых алертов. Названия настроек сделаны двуязычными, потому что Pine не умеет менять их динамически.\nEN: Switches dashboard, labels, and text-alert language. Setting titles are bilingual because Pine cannot change input titles dynamically.")
+i_side = input.string("BUY+SELL", "Направление сигналов / Signal Direction", options=["BUY", "SELL", "BUY+SELL"], group=GRP_CORE, tooltip="RU: Какие торговые сигналы разрешены в логике индикатора.\nEN: Selects which trade signals are allowed by the indicator logic.")
+i_signal_mode = input.string("Break+Retest", "Тип сигнала / Signal Mode", options=["Break", "Retest", "Break+Retest"], group=GRP_CORE, tooltip="RU: Break - вход на пробой зоны; Retest - вход после возврата к пробитой зоне; Break+Retest - оба варианта.\nEN: Break enters on zone break; Retest enters after a return to the broken zone; Break+Retest allows both.")
+i_use_standard = input.bool(true, "Стандартный OHLC / Standard OHLC Source", group=GRP_CORE, tooltip="RU: На нестандартных графиках берёт обычные OHLC-данные тикера через ticker.standard().\nEN: On non-standard charts, uses regular ticker OHLC data through ticker.standard().")
+i_block_nonstandard = input.bool(true, "Блокировать нестандартные графики / Block Non-Standard Charts", group=GRP_CORE, tooltip="RU: Отключает сигналы на Heikin Ashi, Renko, Kagi, Line Break и Point & Figure.\nEN: Blocks signals on Heikin Ashi, Renko, Kagi, Line Break, and Point & Figure charts.")
+i_confirmed = input.bool(true, "Только закрытый бар / Confirmed Bar Signals", group=GRP_CORE, tooltip="RU: Сигналы появляются только после закрытия бара.\nEN: Signals are generated only after bar close.")
+i_one_setup_at_time = input.bool(true, "Один активный сетап / One Active Setup At A Time", group=GRP_CORE, tooltip="RU: Новый сигнал игнорируется, пока текущий план не закрылся по TP/SL.\nEN: Ignores new signals while the current trade plan is active.")
+
+i_pivot_len = input.int(13, "Длина свинга / Swing Pivot Length", minval=2, maxval=50, group=GRP_ZONE, tooltip="RU: Количество баров слева/справа для подтверждения swing high/low. Больше значение - меньше, но сильнее зоны.\nEN: Bars left/right used to confirm swing highs/lows. Higher values create fewer but stronger zones.")
+i_max_zones = input.int(10, "Максимум активных зон / Max Active Zones", minval=2, maxval=40, group=GRP_ZONE, tooltip="RU: Сколько лучших зон хранить одновременно.\nEN: Maximum number of best zones kept at the same time.")
+i_atr_len = input.int(14, "ATR период / ATR Length", minval=2, maxval=100, group=GRP_ZONE, tooltip="RU: ATR используется для ширины зон, SL и реакции ретеста.\nEN: ATR is used for zone width, stop distance, and retest reaction.")
+i_zone_width_atr = input.float(0.18, "Половина зоны ATR x / Zone Half Width ATR x", minval=0.02, maxval=2.0, step=0.02, group=GRP_ZONE, tooltip="RU: Толщина зоны вокруг swing-уровня в долях ATR.\nEN: Zone thickness around the swing level, expressed as ATR fraction.")
+i_merge_atr = input.float(0.55, "Слияние зон ATR x / Merge Distance ATR x", minval=0.05, maxval=3.0, step=0.05, group=GRP_ZONE, tooltip="RU: Близкие зоны одного типа объединяются, если расстояние между ними меньше этого значения.\nEN: Nearby zones of the same type are merged when their distance is below this value.")
+i_volume_len = input.int(20, "Средний объём / Volume Average Length", minval=2, maxval=200, group=GRP_ZONE, tooltip="RU: Период средней величины объёма для оценки силы зоны.\nEN: Volume average period used to score zone strength.")
+i_reaction_bars = input.int(5, "Бары реакции / Reaction Bars", minval=1, maxval=30, group=GRP_ZONE, tooltip="RU: Сколько баров после pivot участвует в оценке реакции цены от зоны.\nEN: How many bars after the pivot are used to estimate price reaction.")
+i_min_score = input.float(35.0, "Минимальный score / Minimum Zone Score", minval=0.0, maxval=100.0, step=1.0, group=GRP_ZONE, tooltip="RU: Минимальная оценка зоны для отображения и сигналов.\nEN: Minimum zone score required for display and signals.")
+i_age_bars = input.int(600, "Возраст зоны, бары / Max Zone Age Bars", minval=50, maxval=5000, group=GRP_ZONE, tooltip="RU: Через сколько баров старая зона удаляется.\nEN: Number of bars after which an old zone is removed.")
+
+i_retest_min = input.int(2, "Мин. баров до ретеста / Retest Min Bars After Break", minval=1, maxval=100, group=GRP_SIGNAL, tooltip="RU: Минимальная пауза после пробоя перед допустимым ретестом.\nEN: Minimum delay after a break before a retest can trigger.")
+i_retest_max = input.int(30, "Макс. баров на ретест / Retest Max Bars After Break", minval=3, maxval=300, group=GRP_SIGNAL, tooltip="RU: Максимальное окно, в котором ретест считается актуальным.\nEN: Maximum window where a retest remains valid.")
+i_body_min = input.float(0.35, "Тело пробоя / Break Body Ratio", minval=0.0, maxval=1.0, step=0.05, group=GRP_SIGNAL, tooltip="RU: Минимальная доля тела свечи от полного диапазона бара для пробоя.\nEN: Minimum candle body share of the full bar range required for a break.")
+i_use_volume_filter = input.bool(false, "Фильтр объёма / Break Volume Filter", group=GRP_SIGNAL, tooltip="RU: Требует повышенный объём на баре пробоя.\nEN: Requires elevated volume on the break bar.")
+i_volume_mult = input.float(1.15, "Множитель объёма / Volume Multiplier", minval=0.1, maxval=10.0, step=0.05, group=GRP_SIGNAL, tooltip="RU: Пробой проходит фильтр, если объём выше среднего на этот множитель.\nEN: Break passes the filter when volume exceeds average volume by this multiplier.")
+i_retest_reaction = input.float(0.35, "Реакция ретеста ATR x / Retest Reaction ATR x", minval=0.05, maxval=3.0, step=0.05, group=GRP_SIGNAL, tooltip="RU: Минимальный отскок от зоны на ретесте в долях ATR.\nEN: Minimum bounce from the zone during retest, expressed as ATR fraction.")
+i_use_cci_filter = input.bool(true, "CCI фильтр порога / CCI Threshold Filter", group=GRP_SIGNAL, tooltip="RU: Включает пороговый CCI-фильтр: BUY только ниже/на нижнем пороге, SELL только выше/на верхнем пороге.\nEN: Enables threshold CCI filter: BUY only at/below the lower threshold, SELL only at/above the upper threshold.")
+i_cci_len = input.int(20, "CCI период / CCI Length", minval=2, maxval=200, group=GRP_SIGNAL, tooltip="RU: Период CCI. Сами условия входа задаются порогами ниже.\nEN: CCI length. Entry conditions are controlled by the thresholds below.")
+i_cci_buy_level = input.float(-100.0, "CCI BUY порог / CCI BUY Threshold", minval=-500.0, maxval=0.0, step=5.0, group=GRP_SIGNAL, tooltip="RU: BUY разрешён, когда CCI меньше или равен этому уровню. По умолчанию -100.\nEN: BUY is allowed when CCI is less than or equal to this level. Default is -100.")
+i_cci_sell_level = input.float(100.0, "CCI SELL порог / CCI SELL Threshold", minval=0.0, maxval=500.0, step=5.0, group=GRP_SIGNAL, tooltip="RU: SELL разрешён, когда CCI больше или равен этому уровню. По умолчанию +100.\nEN: SELL is allowed when CCI is greater than or equal to this level. Default is +100.")
+
+i_sl_mode = input.string("Zone+ATR", "Тип SL / SL Mode", options=["Zone+ATR", "ATR", "Swing"], group=GRP_RISK, tooltip="RU: Zone+ATR ставит SL за пробитой зоной; ATR использует фиксированный ATR; Swing берёт ближайший swing.\nEN: Zone+ATR places SL behind the broken zone; ATR uses fixed ATR distance; Swing uses recent swing.")
+i_sl_atr = input.float(1.25, "SL ATR x / SL ATR x", minval=0.2, maxval=10.0, step=0.05, group=GRP_RISK, tooltip="RU: ATR-множитель для SL в режиме ATR и дополнительный запас в Zone+ATR.\nEN: ATR multiplier for SL in ATR mode and safety buffer in Zone+ATR mode.")
+i_swing_sl_len = input.int(10, "Swing SL период / Swing SL Lookback", minval=2, maxval=100, group=GRP_RISK, tooltip="RU: Период поиска swing-уровня для SL.\nEN: Lookback period for swing-based SL.")
+i_tp1_r = input.float(1.0, "TP1 R / TP1 R", minval=0.2, maxval=10.0, step=0.05, group=GRP_RISK, tooltip="RU: Цель TP1 в R от риска сделки.\nEN: TP1 target measured in trade risk R.")
+i_use_tp2 = input.bool(true, "Включить TP2 / Enable TP2", group=GRP_RISK, tooltip="RU: Показывать TP2 и учитывать его в симуляции. Если выключено, линия TP2 не рисуется.\nEN: Shows TP2 and includes it in simulation. If disabled, TP2 line is not drawn.")
+i_tp2_r = input.float(2.0, "TP2 R / TP2 R", minval=0.3, maxval=20.0, step=0.05, group=GRP_RISK, tooltip="RU: Цель TP2 в R.\nEN: TP2 target measured in R.")
+i_use_tp3 = input.bool(true, "Включить TP3 / Enable TP3", group=GRP_RISK, tooltip="RU: Показывать TP3 и учитывать его как финальную цель. Если выключено, линия TP3 не рисуется.\nEN: Shows TP3 and treats it as final target. If disabled, TP3 line is not drawn.")
+i_tp3_r = input.float(3.0, "TP3 R / TP3 R", minval=0.4, maxval=30.0, step=0.05, group=GRP_RISK, tooltip="RU: Цель TP3 в R.\nEN: TP3 target measured in R.")
+i_use_be = input.bool(true, "БУ после TP1 / Break-Even After TP1", group=GRP_RISK, tooltip="RU: После касания TP1 переносит SL в точку входа.\nEN: Moves SL to entry after TP1 is touched.")
+
+i_theme = input.string("Auto", "Тема / Theme", options=["Auto", "Dark", "Light"], group=GRP_VIS, tooltip="RU: Цветовая тема дашборда и подписей.\nEN: Color theme for dashboard and labels.")
+i_show_zones = input.bool(true, "Показывать зоны / Show Zones", group=GRP_VIS, tooltip="RU: Показывает активные зоны справа от графика.\nEN: Shows active zones to the right of the chart.")
+i_show_zone_labels = input.bool(true, "Подписи зон / Show Zone Labels", group=GRP_VIS, tooltip="RU: Показывает рейтинг и количество касаний зоны.\nEN: Shows zone rating and touch count.")
+i_show_plan_labels = input.bool(true, "Подписи Enter/SL/TP / Show Entry/SL/TP Labels", group=GRP_VIS, tooltip="RU: Показывает подписи линий плана сделки.\nEN: Shows trade-plan line labels.")
+i_show_table = input.bool(true, "Таблица статистики / Show Statistics Table", group=GRP_VIS, tooltip="RU: Показывает дашборд с текущим состоянием и статистикой.\nEN: Shows dashboard with current state and statistics.")
+i_table_pos = input.string("Top Right", "Позиция дашборда / Dashboard Position", options=["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group=GRP_VIS, tooltip="RU: 8 положений дашборда: углы, верх/низ по центру, середина слева/справа.\nEN: 8 dashboard positions: corners, top/bottom center, and middle left/right.")
+i_table_size = input.string("Normal", "Размер дашборда / Dashboard Size", options=["Very Small", "Medium", "Normal", "Large"], group=GRP_VIS, tooltip="RU: Размер текста в таблице.\nEN: Text size in the table.")
+i_forward_bars = input.int(30, "Длина линий плана / Plan Line Forward Bars", minval=5, maxval=200, group=GRP_VIS, tooltip="RU: Насколько вправо продлеваются линии Enter/SL/TP.\nEN: How far trade-plan lines extend to the right.")
+i_zone_offset = input.int(3, "Отступ зон вправо / Zone Right Offset Bars", minval=1, maxval=50, group=GRP_VIS, tooltip="RU: На сколько баров правее последней свечи начинается блок зон.\nEN: How many bars to the right of the last candle the zone block starts.")
+i_zone_forward = input.int(30, "Ширина зон вправо / Zone Width To The Right Bars", minval=20, maxval=100, group=GRP_VIS, tooltip="RU: Горизонтальная длина зоны справа от графика.\nEN: Horizontal zone length to the right of the chart.")
+i_bull_color = input.color(color.lime, "Цвет спроса / Demand Color", group=GRP_VIS, tooltip="RU: Цвет зон спроса. Визуально такие зоны показываются только ниже текущей цены.\nEN: Demand zone color. Visually, these zones are shown only below current price.")
+i_bear_color = input.color(color.red, "Цвет предложения / Supply Color", group=GRP_VIS, tooltip="RU: Цвет зон предложения. Визуально такие зоны показываются только выше текущей цены.\nEN: Supply zone color. Visually, these zones are shown only above current price.")
+
+i_alert_side = input.string("BUY+SELL", "Направление алертов / Alert Direction", options=["BUY", "SELL", "BUY+SELL"], group=GRP_ALERT, tooltip="RU: Какие алерты отправлять: только BUY, только SELL или оба направления.\nEN: Select alert side: BUY only, SELL only, or both.")
+i_alert_format = input.string("Text", "Формат алерта / Alert Format", options=["Text", "JSON"], group=GRP_ALERT, tooltip="RU: Text - формат в стиле Telegram; JSON - структура для webhook.\nEN: Text uses Telegram-style formatting; JSON is structured for webhooks.")
+i_alert_timezone = input.string("Exchange", "Часовой пояс алерта / Alert Time Zone", options=["Exchange", "UTC", "Europe/Kyiv", "Europe/London", "America/New_York"], group=GRP_ALERT, tooltip="RU: Часовой пояс времени в алерте.\nEN: Timezone used in alert timestamps.")
+i_alert_on_entry = input.bool(true, "Алерт на вход / Alert On Entry", group=GRP_ALERT, tooltip="RU: Отправлять алерт при появлении BUY/SELL сетапа.\nEN: Sends alert when a BUY/SELL setup appears.")
+i_alert_on_events = input.bool(true, "Алерты событий TP/SL / TP/SL Event Alerts", group=GRP_ALERT, tooltip="RU: Отправлять продолжение алерта по активному сетапу: TP1/TP2/TP3 достигнут, STOP LOSS или BE STOP.\nEN: Sends follow-up alerts for the active setup: TP1/TP2/TP3 reached, STOP LOSS, or BE STOP.")
+
+// ── Source data ──────────────────────────────────────────────────────────────
+string standard_ticker = ticker.standard(syminfo.tickerid)
+[std_o, std_h, std_l, std_c, std_v] = request.security(standard_ticker, timeframe.period, [open, high, low, close, volume], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+float o = i_use_standard ? std_o : open
+float h = i_use_standard ? std_h : high
+float l = i_use_standard ? std_l : low
+float c = i_use_standard ? std_c : close
+float v = i_use_standard ? std_v : volume
+
+bool nonstandard_chart = chart.is_heikinashi or chart.is_renko or chart.is_linebreak or chart.is_kagi or chart.is_pnf
+bool chart_ok = not i_block_nonstandard or not nonstandard_chart
+bool confirmed_ok = not i_confirmed or barstate.isconfirmed
+bool ru = i_lang == "ru"
+bool alert_buy_ok = i_alert_side == "BUY" or i_alert_side == "BUY+SELL"
+bool alert_sell_ok = i_alert_side == "SELL" or i_alert_side == "BUY+SELL"
+
+bool is_dark = i_theme == "Dark" ? true : i_theme == "Light" ? false : color.r(chart.bg_color) < 128
+color dash_bg = is_dark ? color.new(color.black, 82) : color.new(color.white, 8)
+color dash_border = is_dark ? color.new(color.gray, 70) : color.new(color.gray, 35)
+color dash_text = is_dark ? color.white : color.rgb(20, 20, 20)
+color dash_muted = is_dark ? color.new(color.white, 25) : color.new(color.black, 35)
+color dash_header_bg = is_dark ? color.new(color.blue, 60) : color.new(color.blue, 20)
+color dash_header_text = color.white
+dash_size = i_table_size == "Very Small" ? size.tiny : i_table_size == "Medium" ? size.small : i_table_size == "Large" ? size.large : size.normal
+dash_pos = switch i_table_pos
+    "Top Left" => position.top_left
+    "Top Center" => position.top_center
+    "Top Right" => position.top_right
+    "Middle Left" => position.middle_left
+    "Middle Right" => position.middle_right
+    "Bottom Left" => position.bottom_left
+    "Bottom Center" => position.bottom_center
+    "Bottom Right" => position.bottom_right
+    => position.top_right
+
+// ── Base calculations ────────────────────────────────────────────────────────
+float tr = math.max(h - l, math.max(math.abs(h - nz(c[1], c)), math.abs(l - nz(c[1], c))))
+float atr = ta.rma(tr, i_atr_len)
+float vol_avg = ta.sma(v[1], i_volume_len)
+float bar_range = h - l
+float body_ratio = bar_range > 0.0 ? math.abs(c - o) / bar_range : 0.0
+bool volume_ok = not i_use_volume_filter or na(v) or na(vol_avg) or v >= vol_avg * i_volume_mult
+float cci = ta.cci((h + l + c) / 3.0, i_cci_len)
+bool cci_rising = cci > cci[1]
+bool cci_falling = cci < cci[1]
+bool cci_buy_ok = not i_use_cci_filter or cci <= i_cci_buy_level
+bool cci_sell_ok = not i_use_cci_filter or cci >= i_cci_sell_level
+float ph = ta.pivothigh(h, i_pivot_len, i_pivot_len)
+float pl = ta.pivotlow(l, i_pivot_len, i_pivot_len)
+
+// ── Storage ──────────────────────────────────────────────────────────────────
+var array<float> z_top = array.new<float>()
+var array<float> z_bot = array.new<float>()
+var array<float> z_score = array.new<float>()
+var array<int> z_type = array.new<int>()
+var array<int> z_created = array.new<int>()
+var array<int> z_touches = array.new<int>()
+var array<bool> z_broken = array.new<bool>()
+var array<int> z_break_bar = array.new<int>()
+var array<box> z_box = array.new<box>()
+var array<label> z_label = array.new<label>()
+
+var int last_break_dir = 0
+var int last_break_bar = na
+var float last_break_top = na
+var float last_break_bot = na
+var float last_break_score = na
+var string last_signal_kind = ""
+var bool last_break_retested = false
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+f_delete_box(box bx) =>
+    if not na(bx)
+        box.delete(bx)
+
+f_delete_label(label lb) =>
+    if not na(lb)
+        label.delete(lb)
+
+f_delete_line(line ln) =>
+    if not na(ln)
+        line.delete(ln)
+
+f_zone_mid(int idx) =>
+    (array.get(z_top, idx) + array.get(z_bot, idx)) * 0.5
+
+f_score_transp(float score) =>
+    score >= 80.0 ? 76 : score >= 60.0 ? 82 : score >= 40.0 ? 88 : 93
+
+f_score_text(float score, int touches, bool broken, int kind) =>
+    string tier = score >= 80.0 ? "A" : score >= 60.0 ? "B" : score >= 40.0 ? "C" : "D"
+    string side_txt = kind == 1 ? (ru ? "П" : "S") : (ru ? "С" : "D")
+    side_txt + " " + tier + " " + str.tostring(score, "#") + (touches > 1 ? " x" + str.tostring(touches) : "") + (broken ? " brk" : "")
+
+f_remove_zone(int idx) =>
+    f_delete_box(array.get(z_box, idx))
+    f_delete_label(array.get(z_label, idx))
+    array.remove(z_top, idx)
+    array.remove(z_bot, idx)
+    array.remove(z_score, idx)
+    array.remove(z_type, idx)
+    array.remove(z_created, idx)
+    array.remove(z_touches, idx)
+    array.remove(z_broken, idx)
+    array.remove(z_break_bar, idx)
+    array.remove(z_box, idx)
+    array.remove(z_label, idx)
+
+f_time_text() =>
+    string tz = i_alert_timezone == "Exchange" ? syminfo.timezone : i_alert_timezone
+    [str.format_time(time_close, "HH:mm", tz), tz]
+
+f_fmt(float value) =>
+    str.tostring(value, format.mintick)
+
+f_alert_message(string event_name, string setup_kind, string side, float entry, float sl, float tp1, float tp2, float tp3, float score, float risk_r) =>
+    [hhmm, tz] = f_time_text()
+    string msg = ""
+    string tp2_txt = i_use_tp2 ? f_fmt(tp2) : "off"
+    string tp3_txt = i_use_tp3 ? f_fmt(tp3) : "off"
+    float risk_pct = entry != 0.0 ? math.abs(entry - sl) / entry * 100.0 : na
+    if i_alert_format == "JSON"
+        msg := "{\"script\":\"E8S\",\"event\":\"" + event_name + "\",\"setup\":\"" + setup_kind + "\",\"side\":\"" + side + "\",\"ticker\":\"" + syminfo.ticker + "\",\"exchange\":\"" + syminfo.prefix + "\",\"timeframe\":\"" + timeframe.period + "\",\"time\":\"" + hhmm + "\",\"timezone\":\"" + tz + "\",\"entry\":" + f_fmt(entry) + ",\"sl\":" + f_fmt(sl) + ",\"tp1\":" + f_fmt(tp1) + ",\"tp2\":\"" + tp2_txt + "\",\"tp3\":\"" + tp3_txt + "\",\"score\":" + str.tostring(score, "#") + ",\"risk_pct\":" + str.tostring(risk_pct, "#.##") + ",\"r_target\":" + str.tostring(risk_r, "#.##") + ",\"cci\":" + str.tostring(cci, "#.##") + "}"
+    else
+        string icon = side == "BUY" ? "🟢" : "🔴"
+        string title = ru ? "E8S Сетап" : "E8S Setup"
+        string event_txt = ru ? (event_name == "Entry" ? "Вход" : event_name) : event_name
+        string setup_txt = setup_kind == "Break" ? (ru ? "Пробой" : "Break") : (ru ? "Ретест" : "Retest")
+        string risk_txt = na(risk_pct) ? "n/a" : str.tostring(risk_pct, "#.##") + "%"
+        msg := "📊 " + title + "\n\n" + icon + " " + side + " | " + event_txt + " | " + setup_txt + "\n\n" + (ru ? "Символ" : "Symbol") + ": " + syminfo.prefix + ":" + syminfo.ticker + "\nTF: " + timeframe.period + "\n" + (ru ? "Время" : "Time") + ": " + hhmm + " (" + tz + ")\n" + (ru ? "Score" : "Score") + ": " + str.tostring(score, "#") + "\n" + (ru ? "Риск" : "Risk") + ": " + risk_txt + "\nCCI: " + str.tostring(cci, "#.##") + (cci_rising ? " ↑" : cci_falling ? " ↓" : " →") + "\n\nEnter: " + f_fmt(entry) + "\nSL: " + f_fmt(sl) + "\nTP1: " + f_fmt(tp1) + "\nTP2: " + tp2_txt + "\nTP3: " + tp3_txt
+    msg
+
+f_event_alert_message(string event_name, string side, float event_price, float entry, float sl, float tp1, float tp2, float tp3, float score) =>
+    [hhmm, tz] = f_time_text()
+    string msg = ""
+    string tp2_txt = i_use_tp2 ? f_fmt(tp2) : "off"
+    string tp3_txt = i_use_tp3 ? f_fmt(tp3) : "off"
+    if i_alert_format == "JSON"
+        msg := "{\"script\":\"E8S\",\"event\":\"" + event_name + "\",\"side\":\"" + side + "\",\"ticker\":\"" + syminfo.ticker + "\",\"exchange\":\"" + syminfo.prefix + "\",\"timeframe\":\"" + timeframe.period + "\",\"time\":\"" + hhmm + "\",\"timezone\":\"" + tz + "\",\"price\":" + f_fmt(event_price) + ",\"entry\":" + f_fmt(entry) + ",\"sl\":" + f_fmt(sl) + ",\"tp1\":" + f_fmt(tp1) + ",\"tp2\":\"" + tp2_txt + "\",\"tp3\":\"" + tp3_txt + "\",\"score\":" + str.tostring(score, "#") + "}"
+    else
+        string icon = str.contains(event_name, "TP") ? "✅" : event_name == "BE STOP" ? "🟠" : "❌"
+        string event_txt = event_name == "STOP LOSS" ? (ru ? "Стоп-лосс" : "Stop loss") : event_name == "BE STOP" ? (ru ? "Стоп в БУ" : "Break-even stop") : event_name + (ru ? " достигнут" : " reached")
+        msg := icon + " E8S " + (ru ? "Событие сетапа" : "Setup Event") + "\n\n" + side + " | " + event_txt + "\n\n" + (ru ? "Символ" : "Symbol") + ": " + syminfo.prefix + ":" + syminfo.ticker + "\nTF: " + timeframe.period + "\n" + (ru ? "Время" : "Time") + ": " + hhmm + " (" + tz + ")\n" + (ru ? "Цена события" : "Event price") + ": " + f_fmt(event_price) + "\nScore: " + str.tostring(score, "#") + "\n\nEnter: " + f_fmt(entry) + "\nSL: " + f_fmt(sl) + "\nTP1: " + f_fmt(tp1) + "\nTP2: " + tp2_txt + "\nTP3: " + tp3_txt
+    msg
+
+f_add_zone(bool do_add, float price, int kind, simple int pivot_offset) =>
+    if do_add
+        float width = atr[pivot_offset] * i_zone_width_atr
+        float top = price + width
+        float bot = price - width
+        float pivot_vol = nz(v[pivot_offset], 0.0)
+        float avg_vol = nz(vol_avg[pivot_offset], 0.0)
+        float vol_score = avg_vol > 0.0 ? math.min(35.0, pivot_vol / avg_vol * 18.0) : 15.0
+        float reaction = 0.0
+        int loop_end = math.min(i_reaction_bars, pivot_offset)
+        for j = 1 to loop_end
+            float move = kind == 1 ? price - nz(l[pivot_offset - j], price) : nz(h[pivot_offset - j], price) - price
+            reaction := math.max(reaction, move)
+        float reaction_score = atr[pivot_offset] > 0.0 ? math.min(35.0, reaction / atr[pivot_offset] * 12.0) : 0.0
+        float base_score = math.min(100.0, 20.0 + vol_score + reaction_score)
+        int pivot_bar = bar_index - pivot_offset
+        float merge_dist = atr * i_merge_atr
+        int merge_idx = -1
+        int count = array.size(z_top)
+        if count > 0
+            for idx = 0 to count - 1
+                if merge_idx == -1 and array.get(z_type, idx) == kind and not array.get(z_broken, idx)
+                    if math.abs(f_zone_mid(idx) - price) <= merge_dist
+                        merge_idx := idx
+        if merge_idx >= 0
+            array.set(z_top, merge_idx, math.max(array.get(z_top, merge_idx), top))
+            array.set(z_bot, merge_idx, math.min(array.get(z_bot, merge_idx), bot))
+            int touches = array.get(z_touches, merge_idx) + 1
+            float old_score = array.get(z_score, merge_idx)
+            array.set(z_touches, merge_idx, touches)
+            array.set(z_score, merge_idx, math.min(100.0, old_score + base_score * 0.25 + math.sqrt(touches) * 3.0))
+        else
+            box bx = na
+            label lb = na
+            array.push(z_top, top)
+            array.push(z_bot, bot)
+            array.push(z_score, base_score)
+            array.push(z_type, kind)
+            array.push(z_created, pivot_bar)
+            array.push(z_touches, 1)
+            array.push(z_broken, false)
+            array.push(z_break_bar, na)
+            array.push(z_box, bx)
+            array.push(z_label, lb)
+
+// ── Build zones ──────────────────────────────────────────────────────────────
+f_add_zone(confirmed_ok and not na(ph), ph, 1, i_pivot_len)
+f_add_zone(confirmed_ok and not na(pl), pl, -1, i_pivot_len)
+
+if confirmed_ok and array.size(z_top) > 0
+    int idx_rm = array.size(z_top) - 1
+    while idx_rm >= 0
+        bool old_zone = bar_index - array.get(z_created, idx_rm) > i_age_bars
+        bool weak_zone = array.get(z_score, idx_rm) < 5.0
+        bool stale_break = array.get(z_broken, idx_rm) and not na(array.get(z_break_bar, idx_rm)) and bar_index - array.get(z_break_bar, idx_rm) > i_retest_max * 2
+        if old_zone or weak_zone or stale_break
+            f_remove_zone(idx_rm)
+        idx_rm -= 1
+
+if confirmed_ok
+    int guard = 0
+    while array.size(z_top) > i_max_zones and guard < 100
+        float min_score = 100000.0
+        int min_idx = 0
+        for idx = 0 to array.size(z_score) - 1
+            float score = array.get(z_score, idx)
+            if score < min_score
+                min_score := score
+                min_idx := idx
+        f_remove_zone(min_idx)
+        guard += 1
+
+// ── Break and retest signals ─────────────────────────────────────────────────
+bool allow_buy = i_side == "BUY" or i_side == "BUY+SELL"
+bool allow_sell = i_side == "SELL" or i_side == "BUY+SELL"
+bool allow_break = i_signal_mode == "Break" or i_signal_mode == "Break+Retest"
+bool allow_retest = i_signal_mode == "Retest" or i_signal_mode == "Break+Retest"
+bool no_active_requirement = not i_one_setup_at_time
+
+var int active_dir = 0
+var int active_entry_bar = na
+var float active_entry = na
+var float active_sl = na
+var float active_tp1 = na
+var float active_tp2 = na
+var float active_tp3 = na
+var float active_score = na
+var bool tp1_hit = false
+var bool tp2_hit = false
+var bool tp3_hit = false
+var bool be_active = false
+
+bool setup_free = no_active_requirement or active_dir == 0
+bool sig_break_bull = false
+bool sig_break_bear = false
+bool sig_retest_bull = false
+bool sig_retest_bear = false
+
+if chart_ok and confirmed_ok and array.size(z_top) > 0
+    for idx = 0 to array.size(z_top) - 1
+        if not array.get(z_broken, idx) and array.get(z_score, idx) >= i_min_score
+            int kind = array.get(z_type, idx)
+            float top = array.get(z_top, idx)
+            float bot = array.get(z_bot, idx)
+            if kind == 1 and allow_buy and cci_buy_ok and c > top and c[1] <= top and body_ratio >= i_body_min and volume_ok and not sig_break_bull
+                array.set(z_broken, idx, true)
+                array.set(z_break_bar, idx, bar_index)
+                last_break_dir := 1
+                last_break_bar := bar_index
+                last_break_top := top
+                last_break_bot := bot
+                last_break_score := array.get(z_score, idx)
+                last_signal_kind := "Break"
+                last_break_retested := false
+                sig_break_bull := true
+            if kind == -1 and allow_sell and cci_sell_ok and c < bot and c[1] >= bot and body_ratio >= i_body_min and volume_ok and not sig_break_bear
+                array.set(z_broken, idx, true)
+                array.set(z_break_bar, idx, bar_index)
+                last_break_dir := -1
+                last_break_bar := bar_index
+                last_break_top := top
+                last_break_bot := bot
+                last_break_score := array.get(z_score, idx)
+                last_signal_kind := "Break"
+                last_break_retested := false
+                sig_break_bear := true
+
+if chart_ok and confirmed_ok and not na(last_break_bar) and last_break_dir != 0
+    int bars_since_break = bar_index - last_break_bar
+    bool in_retest_window = bars_since_break >= i_retest_min and bars_since_break <= i_retest_max
+    if in_retest_window and not last_break_retested
+        if last_break_dir == 1 and allow_buy and cci_buy_ok
+            bool touched = l <= last_break_top and h >= last_break_bot
+            bool reacted = c > last_break_top and (c - l) >= atr * i_retest_reaction
+            if touched and reacted
+                sig_retest_bull := true
+                last_signal_kind := "Retest"
+                last_break_retested := true
+        if last_break_dir == -1 and allow_sell and cci_sell_ok
+            bool touched = h >= last_break_bot and l <= last_break_top
+            bool reacted = c < last_break_bot and (h - c) >= atr * i_retest_reaction
+            if touched and reacted
+                sig_retest_bear := true
+                last_signal_kind := "Retest"
+                last_break_retested := true
+
+bool enter_long = setup_free and ((allow_break and sig_break_bull) or (allow_retest and sig_retest_bull))
+bool enter_short = setup_free and ((allow_break and sig_break_bear) or (allow_retest and sig_retest_bear))
+enter_short := enter_short and not enter_long
+
+// ── Plan lines ───────────────────────────────────────────────────────────────
+var line line_enter = na
+var line line_sl = na
+var line line_tp1 = na
+var line line_tp2 = na
+var line line_tp3 = na
+var label label_enter = na
+var label label_sl = na
+var label label_tp1 = na
+var label label_tp2 = na
+var label label_tp3 = na
+
+f_clear_plan() =>
+    f_delete_line(line_enter)
+    f_delete_line(line_sl)
+    f_delete_line(line_tp1)
+    f_delete_line(line_tp2)
+    f_delete_line(line_tp3)
+    f_delete_label(label_enter)
+    f_delete_label(label_sl)
+    f_delete_label(label_tp1)
+    f_delete_label(label_tp2)
+    f_delete_label(label_tp3)
+
+// ── Statistics ───────────────────────────────────────────────────────────────
+var int stats_trades = 0
+var int stats_wins = 0
+var int stats_losses = 0
+var int stats_tp1 = 0
+var int stats_tp2 = 0
+var int stats_tp3 = 0
+var int stats_be = 0
+var float stats_r = 0.0
+float swing_sl_long = ta.lowest(l, i_swing_sl_len)
+float swing_sl_short = ta.highest(h, i_swing_sl_len)
+
+if enter_long or enter_short
+    int side = enter_long ? 1 : -1
+    float entry = c
+    float zone_sl = side == 1 ? last_break_bot - atr * 0.2 : last_break_top + atr * 0.2
+    float atr_sl = side == 1 ? entry - atr * i_sl_atr : entry + atr * i_sl_atr
+    float swing_sl = side == 1 ? swing_sl_long : swing_sl_short
+    float sl = i_sl_mode == "ATR" ? atr_sl : i_sl_mode == "Swing" ? swing_sl : zone_sl
+    float risk = math.max(math.abs(entry - sl), syminfo.mintick)
+    float tp1 = entry + side * risk * i_tp1_r
+    float tp2 = entry + side * risk * i_tp2_r
+    float tp3 = entry + side * risk * i_tp3_r
+
+    f_clear_plan()
+    line_enter := line.new(bar_index, entry, bar_index + i_forward_bars, entry, extend=extend.none, color=color.blue, width=2)
+    line_sl := line.new(bar_index, sl, bar_index + i_forward_bars, sl, extend=extend.none, color=color.red, width=2)
+    line_tp1 := line.new(bar_index, tp1, bar_index + i_forward_bars, tp1, extend=extend.none, color=color.green, width=1, style=line.style_dashed)
+    if i_use_tp2
+        line_tp2 := line.new(bar_index, tp2, bar_index + i_forward_bars, tp2, extend=extend.none, color=color.green, width=1, style=line.style_dashed)
+    if i_use_tp3
+        line_tp3 := line.new(bar_index, tp3, bar_index + i_forward_bars, tp3, extend=extend.none, color=color.green, width=2, style=line.style_dashed)
+    if i_show_plan_labels
+        int lx = bar_index + i_forward_bars + 1
+        label_enter := label.new(lx, entry, (ru ? "ВХОД " : "ENTER ") + f_fmt(entry), color=color.blue, textcolor=color.white, style=label.style_label_left, size=size.small)
+        label_sl := label.new(lx, sl, "SL " + f_fmt(sl), color=color.red, textcolor=color.white, style=label.style_label_left, size=size.small)
+        label_tp1 := label.new(lx, tp1, "TP1 " + f_fmt(tp1), color=color.green, textcolor=color.white, style=label.style_label_left, size=size.small)
+        if i_use_tp2
+            label_tp2 := label.new(lx, tp2, "TP2 " + f_fmt(tp2), color=color.green, textcolor=color.white, style=label.style_label_left, size=size.small)
+        if i_use_tp3
+            label_tp3 := label.new(lx, tp3, "TP3 " + f_fmt(tp3), color=color.green, textcolor=color.white, style=label.style_label_left, size=size.small)
+
+    active_dir := side
+    active_entry_bar := bar_index
+    active_entry := entry
+    active_sl := sl
+    active_tp1 := tp1
+    active_tp2 := tp2
+    active_tp3 := tp3
+    active_score := nz(last_break_score, 0.0)
+    tp1_hit := false
+    tp2_hit := false
+    tp3_hit := false
+    be_active := false
+    bool alert_side_ok = side == 1 ? alert_buy_ok : alert_sell_ok
+    if i_alert_on_entry and alert_side_ok
+        alert(f_alert_message("Entry", last_signal_kind, side == 1 ? "BUY" : "SELL", entry, sl, tp1, tp2, tp3, active_score, i_use_tp3 ? i_tp3_r : i_use_tp2 ? i_tp2_r : i_tp1_r), alert.freq_once_per_bar_close)
+
+bool can_manage = confirmed_ok and active_dir != 0 and bar_index > active_entry_bar
+bool sl_hit = can_manage and (active_dir == 1 ? l <= active_sl : h >= active_sl)
+bool tp1_touch = can_manage and not sl_hit and not tp1_hit and (active_dir == 1 ? h >= active_tp1 : l <= active_tp1)
+bool tp2_touch = can_manage and i_use_tp2 and not sl_hit and not tp2_hit and (active_dir == 1 ? h >= active_tp2 : l <= active_tp2)
+bool tp3_touch = can_manage and i_use_tp3 and not sl_hit and not tp3_hit and (active_dir == 1 ? h >= active_tp3 : l <= active_tp3)
+
+if tp1_touch
+    tp1_hit := true
+    stats_tp1 += 1
+    if i_use_be and (i_use_tp2 or i_use_tp3)
+        active_sl := active_entry
+        be_active := true
+        if not na(line_sl)
+            line.set_y1(line_sl, active_sl)
+            line.set_y2(line_sl, active_sl)
+            line.set_color(line_sl, color.orange)
+        if not na(label_sl)
+            label.set_y(label_sl, active_sl)
+            label.set_text(label_sl, (ru ? "SL БУ " : "SL BE ") + f_fmt(active_sl))
+            label.set_color(label_sl, color.orange)
+    if i_alert_on_events and (active_dir == 1 ? alert_buy_ok : alert_sell_ok)
+        alert(f_event_alert_message("TP1", active_dir == 1 ? "BUY" : "SELL", active_tp1, active_entry, active_sl, active_tp1, active_tp2, active_tp3, active_score), alert.freq_once_per_bar_close)
+if tp2_touch
+    tp2_hit := true
+    stats_tp2 += 1
+    if i_alert_on_events and (active_dir == 1 ? alert_buy_ok : alert_sell_ok)
+        alert(f_event_alert_message("TP2", active_dir == 1 ? "BUY" : "SELL", active_tp2, active_entry, active_sl, active_tp1, active_tp2, active_tp3, active_score), alert.freq_once_per_bar_close)
+if tp3_touch
+    tp3_hit := true
+    stats_tp3 += 1
+    if i_alert_on_events and (active_dir == 1 ? alert_buy_ok : alert_sell_ok)
+        alert(f_event_alert_message("TP3", active_dir == 1 ? "BUY" : "SELL", active_tp3, active_entry, active_sl, active_tp1, active_tp2, active_tp3, active_score), alert.freq_once_per_bar_close)
+
+bool final_target_hit = i_use_tp3 ? tp3_touch : i_use_tp2 ? tp2_touch : tp1_touch
+bool close_win = can_manage and final_target_hit
+bool close_loss = can_manage and sl_hit
+
+if close_win or close_loss
+    stats_trades += 1
+    bool win = tp1_hit or close_win
+    if win
+        stats_wins += 1
+        float r1 = tp1_hit ? i_tp1_r / 3.0 : 0.0
+        float r2 = i_use_tp2 and tp2_hit ? i_tp2_r / 3.0 : 0.0
+        float r3 = i_use_tp3 and tp3_hit ? i_tp3_r / 3.0 : 0.0
+        float single_r = not i_use_tp2 and not i_use_tp3 ? i_tp1_r : r1 + r2 + r3
+        stats_r += single_r
+        if close_loss and be_active
+            stats_be += 1
+    else
+        stats_losses += 1
+        stats_r -= 1.0
+    string exit_result = win ? close_loss and be_active ? "BE STOP" : "WIN" : "STOP LOSS"
+    float exit_price = close_loss ? active_sl : i_use_tp3 ? active_tp3 : i_use_tp2 ? active_tp2 : active_tp1
+    if close_loss and i_alert_on_events and (active_dir == 1 ? alert_buy_ok : alert_sell_ok)
+        alert(f_event_alert_message(exit_result, active_dir == 1 ? "BUY" : "SELL", exit_price, active_entry, active_sl, active_tp1, active_tp2, active_tp3, active_score), alert.freq_once_per_bar_close)
+    label.new(active_entry_bar, active_entry, "★", color=color.new(color.black, 100), textcolor=win ? color.lime : color.red, style=label.style_none, size=size.large)
+    f_clear_plan()
+    line_enter := na
+    line_sl := na
+    line_tp1 := na
+    line_tp2 := na
+    line_tp3 := na
+    label_enter := na
+    label_sl := na
+    label_tp1 := na
+    label_tp2 := na
+    label_tp3 := na
+    active_dir := 0
+    active_entry_bar := na
+    active_entry := na
+    active_sl := na
+    active_tp1 := na
+    active_tp2 := na
+    active_tp3 := na
+    active_score := na
+    tp1_hit := false
+    tp2_hit := false
+    tp3_hit := false
+    be_active := false
+
+if active_dir != 0
+    int x2 = bar_index + i_forward_bars
+    int lx = x2 + 1
+    if not na(line_enter)
+        line.set_x2(line_enter, x2)
+    if not na(line_sl)
+        line.set_x2(line_sl, x2)
+    if not na(line_tp1)
+        line.set_x2(line_tp1, x2)
+    if not na(line_tp2)
+        line.set_x2(line_tp2, x2)
+    if not na(line_tp3)
+        line.set_x2(line_tp3, x2)
+    if i_show_plan_labels and not na(label_enter)
+        label.set_x(label_enter, lx)
+        if not na(label_sl)
+            label.set_x(label_sl, lx)
+        if not na(label_tp1)
+            label.set_x(label_tp1, lx)
+        if not na(label_tp2)
+            label.set_x(label_tp2, lx)
+        if not na(label_tp3)
+            label.set_x(label_tp3, lx)
+
+// ── Draw zones on last bar ───────────────────────────────────────────────────
+if barstate.islast and i_show_zones and array.size(z_top) > 0
+    int left_edge = bar_index + i_zone_offset
+    int right_edge = left_edge + i_zone_forward
+    for idx = 0 to array.size(z_top) - 1
+        float score = array.get(z_score, idx)
+        float top = array.get(z_top, idx)
+        float bot = array.get(z_bot, idx)
+        int visual_kind = top < c ? -1 : bot > c ? 1 : 0
+        bool visible_zone = score >= i_min_score and visual_kind != 0
+        if visible_zone
+            bool broken = array.get(z_broken, idx)
+            color base = visual_kind == 1 ? i_bear_color : i_bull_color
+            int transp = f_score_transp(score)
+            color fill = color.new(base, broken ? math.min(96, transp + 8) : transp)
+            color border = color.new(base, math.max(15, transp - 35))
+            box bx = array.get(z_box, idx)
+            if na(bx)
+                bx := box.new(left_edge, top, right_edge, bot, border_color=border, bgcolor=fill, border_width=1)
+                array.set(z_box, idx, bx)
+            else
+                box.set_left(bx, left_edge)
+                box.set_top(bx, top)
+                box.set_bottom(bx, bot)
+                box.set_right(bx, right_edge)
+                box.set_bgcolor(bx, fill)
+                box.set_border_color(bx, border)
+            if i_show_zone_labels
+                label lb = array.get(z_label, idx)
+                string txt = f_score_text(score, array.get(z_touches, idx), broken, visual_kind)
+                float y = visual_kind == 1 ? top : bot
+                if na(lb)
+                    lb := label.new(left_edge, y, txt, color=color.new(base, 35), textcolor=color.white, style=visual_kind == 1 ? label.style_label_lower_left : label.style_label_upper_left, size=size.tiny)
+                    array.set(z_label, idx, lb)
+                else
+                    label.set_xy(lb, left_edge, y)
+                    label.set_text(lb, txt)
+                    label.set_color(lb, color.new(base, 35))
+                    label.set_style(lb, visual_kind == 1 ? label.style_label_lower_left : label.style_label_upper_left)
+        else
+            f_delete_box(array.get(z_box, idx))
+            f_delete_label(array.get(z_label, idx))
+            box nb = na
+            label nl = na
+            array.set(z_box, idx, nb)
+            array.set(z_label, idx, nl)
+
+// ── Markers and table ────────────────────────────────────────────────────────
+plotshape(enter_long, title="E8S BUY", text="BUY", style=shape.labelup, location=location.belowbar, color=i_bull_color, textcolor=color.white, size=size.small)
+plotshape(enter_short, title="E8S SELL", text="SELL", style=shape.labeldown, location=location.abovebar, color=i_bear_color, textcolor=color.white, size=size.small)
+plotshape(nonstandard_chart and i_block_nonstandard and barstate.islast, title="Non-standard chart blocked", text="STD", style=shape.labeldown, location=location.top, color=color.orange, textcolor=color.white, size=size.small)
+
+var table dash = table.new(dash_pos, 2, 10, bgcolor=dash_bg, border_color=dash_border, border_width=1)
+if i_show_table and barstate.islast
+    int live_zones = 0
+    float best_score = 0.0
+    if array.size(z_top) > 0
+        for idx = 0 to array.size(z_top) - 1
+            float top = array.get(z_top, idx)
+            float bot = array.get(z_bot, idx)
+            int visual_kind = top < c ? -1 : bot > c ? 1 : 0
+            if array.get(z_score, idx) >= i_min_score and visual_kind != 0
+                live_zones += 1
+                best_score := math.max(best_score, array.get(z_score, idx))
+    float win_rate = stats_trades > 0 ? stats_wins / float(stats_trades) * 100.0 : 0.0
+    float avg_r = stats_trades > 0 ? stats_r / float(stats_trades) : 0.0
+    string signal_txt = active_dir == 1 ? (ru ? "BUY активен" : "BUY active") : active_dir == -1 ? (ru ? "SELL активен" : "SELL active") : enter_long ? "BUY" : enter_short ? "SELL" : ru ? "Ожидание" : "Wait"
+    table.cell(dash, 0, 0, "E8S", text_color=dash_header_text, bgcolor=dash_header_bg, text_size=dash_size)
+    table.cell(dash, 1, 0, ru ? "Эпизод 8 Сетап" : "Episode 8 Setup", text_color=dash_header_text, bgcolor=dash_header_bg, text_size=dash_size)
+    table.cell(dash, 0, 1, ru ? "Сигнал" : "Signal", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 1, signal_txt, text_color=active_dir == 1 or enter_long ? color.lime : active_dir == -1 or enter_short ? color.red : dash_muted, text_size=dash_size)
+    table.cell(dash, 0, 2, ru ? "Зоны" : "Zones", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 2, str.tostring(live_zones), text_color=dash_text, text_size=dash_size)
+    table.cell(dash, 0, 3, ru ? "Лучший score" : "Best Score", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 3, str.tostring(best_score, "#"), text_color=best_score >= 60.0 ? color.lime : dash_muted, text_size=dash_size)
+    table.cell(dash, 0, 4, ru ? "Сделки" : "Trades", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 4, str.tostring(stats_trades), text_color=dash_text, text_size=dash_size)
+    table.cell(dash, 0, 5, ru ? "П/У" : "W/L", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 5, str.tostring(stats_wins) + "/" + str.tostring(stats_losses), text_color=dash_text, text_size=dash_size)
+    table.cell(dash, 0, 6, ru ? "Винрейт (история)" : "Win Rate (history)", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 6, stats_trades > 0 ? str.tostring(win_rate, "#.#") + "%" : "—", text_color=win_rate >= 50.0 ? color.lime : color.red, text_size=dash_size)
+    table.cell(dash, 0, 7, "TP1/TP2/TP3", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 7, str.tostring(stats_tp1) + "/" + str.tostring(stats_tp2) + "/" + str.tostring(stats_tp3), text_color=dash_text, text_size=dash_size)
+    table.cell(dash, 0, 8, ru ? "БУ сейвы" : "BE Saves", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 8, str.tostring(stats_be), text_color=color.orange, text_size=dash_size)
+    table.cell(dash, 0, 9, ru ? "Средн. R" : "Avg R", text_color=dash_muted, text_size=dash_size)
+    table.cell(dash, 1, 9, stats_trades > 0 ? str.tostring(avg_r, "+0.00;-0.00") + "R" : "—", text_color=avg_r > 0 ? color.lime : avg_r < 0 ? color.red : dash_muted, text_size=dash_size)
+
+alertcondition(enter_long and alert_buy_ok, "E8S BUY", "E8S BUY setup")
+alertcondition(enter_short and alert_sell_ok, "E8S SELL", "E8S SELL setup")

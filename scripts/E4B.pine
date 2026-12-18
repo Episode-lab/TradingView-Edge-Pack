@@ -1,0 +1,584 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Dev0880 / Episode Lab
+//@version=6
+indicator("Episode 4 Balance", "E4B", overlay=true, max_labels_count=500)
+
+import liquid-trader/ErrorFunctions/3 as err
+import TradingView/Color/2 as clr
+
+// =============================================================================
+// INPUTS & SETTINGS
+// =============================================================================
+var string g_quant = "Statistical Settings"
+i_use_fp = input.bool(false, "Use Native Footprint for Signals", group=g_quant, tooltip="If enabled, absorption signals use cluster data. If disabled, uses macro delta. Footprint data requires a paid TradingView plan.")
+
+var string g_dashboard = "Dashboard Settings"
+i_show_dashboard = input.bool(true, "Show Dashboard", group=g_dashboard, tooltip="Enable or disable the dashboard display")
+i_dashboard_pos = input.string("Top Right", "Position", options=["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group=g_dashboard, tooltip="Dashboard position on chart")
+i_dashboard_size = input.string("Auto", "Size", options=["Auto", "Tiny", "Small", "Normal", "Large"], group=g_dashboard, tooltip="Dashboard text size")
+i_collapse = input.bool(false, "Collapse Table", group=g_dashboard, tooltip="Hide individual exchange rows")
+
+var string g_visual = "Visuals & Theme"
+i_theme = input.string("Auto", "Theme", options=["Auto", "Dark", "Light"], group=g_visual, tooltip="Color theme for dashboard. Auto detects chart background brightness")
+i_bg_transp = input.int(85, "Background Transparency", minval=0, maxval=100, group=g_visual, tooltip="Background transparency percentage")
+i_pressure_theme = input.string("Plasma", "Pressure Color Theme", options=["Magma", "Ice & Neon", "Plasma"], group=g_visual, tooltip="Color gradient for pressure gauge")
+
+var string g_colors = "🎨 Colors"
+i_c_bull = input.color(#00E676, "Bull", inline="bull", group=g_colors, tooltip="Color for bullish signals")
+i_c_bear = input.color(#FF1744, "Bear", inline="bear", group=g_colors, tooltip="Color for bearish signals")
+
+var string g_alerts = "🔔 Alerts"
+i_alert_format = input.string("Text", "Format", options=["Text", "JSON"], group=g_alerts, tooltip="Select alert message format")
+i_trigger_absorb = input.bool(true, "Absorption Signals", group=g_alerts, tooltip="Enable alerts on footprint absorption signals")
+i_trigger_ignition = input.bool(true, "Ignition State", group=g_alerts, tooltip="Enable alerts when aggregated power enters ignition")
+i_trigger_climax_vol = input.bool(true, "Climax Volume", group=g_alerts, tooltip="Enable alerts on volume climax percentile threshold")
+i_trigger_climax_delta = input.bool(true, "Climax Delta", group=g_alerts, tooltip="Enable alerts on delta climax percentile threshold")
+i_trigger_flow_cross = input.bool(true, "Flow Intensity Cross", group=g_alerts, tooltip="Enable alerts when flow intensity exits balance zone")
+i_thresh_climax_vol = input.int(90, "Climax Volume Threshold", minval=50, maxval=100, group=g_alerts, tooltip="Volume percentile threshold for climax alert")
+i_thresh_climax_delta = input.int(95, "Climax Delta Threshold", minval=50, maxval=100, group=g_alerts, tooltip="Delta percentile threshold for climax alert")
+i_thresh_flow_cross = input.int(10, "Flow Cross Threshold", minval=5, maxval=50, group=g_alerts, tooltip="Flow intensity threshold for balance exit alert")
+i_payload_price = input.bool(true, "Include Price", group=g_alerts, tooltip="Include current price in alert message")
+i_payload_agg_power = input.bool(true, "Include Aggregated Power", group=g_alerts, tooltip="Include aggregated power percentage and TF sync count")
+i_payload_global_vol = input.bool(true, "Include Global Volume", group=g_alerts, tooltip="Include total global USD volume in alert message")
+
+// =============================================================================
+// POSITION MAPPING
+// =============================================================================
+f_table_position(string pos) =>
+    switch pos
+        "Top Left"      => position.top_left
+        "Top Center"    => position.top_center
+        "Top Right"     => position.top_right
+        "Middle Left"   => position.middle_left
+        "Middle Center" => position.middle_center
+        "Middle Right"  => position.middle_right
+        "Bottom Left"   => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        "Bottom Right"  => position.bottom_right
+        => position.top_right
+
+// =============================================================================
+// THEME & COLOR ENGINE
+// =============================================================================
+f_luminance(color c) =>
+    0.2126 * (color.r(c) / 255.0) + 0.7152 * (color.g(c) / 255.0) + 0.0722 * (color.b(c) / 255.0)
+
+bool is_dark_theme = i_theme == "Auto" ? f_luminance(chart.bg_color) < 0.5 : i_theme == "Dark"
+color C_BULL = i_c_bull
+color C_BEAR = i_c_bear
+color C_TEXT = is_dark_theme ? color.white : color.black
+color C_TEXT_MUTED = is_dark_theme ? color.gray : color.new(color.black, 40)
+color C_BG = color.new(is_dark_theme ? color.black : color.white, i_bg_transp)
+color C_NEUTRAL = color.gray
+color C_BORDER = color.new(color.gray, 70)
+
+var array<float> p_steps = array.from(40.0, 65.0, 90.0)
+var array<color> p_colors = array.new<color>()
+
+if barstate.isfirst
+    if i_pressure_theme == "Magma"
+        p_colors.push(color.new(C_NEUTRAL, 50))
+        p_colors.push(#FF6D00)
+        p_colors.push(#FFFF00)
+    else if i_pressure_theme == "Ice & Neon"
+        p_colors.push(color.new(C_NEUTRAL, 50))
+        p_colors.push(#2962FF)
+        p_colors.push(#00E5FF)
+    else
+        p_colors.push(color.new(C_NEUTRAL, 50))
+        p_colors.push(color.teal)
+        p_colors.push(color.fuchsia)
+
+// =============================================================================
+// TABLE STATE & INITIALIZATION
+// =============================================================================
+var table t_gvd = na
+var string last_pos = na
+var string last_size = na
+
+if barstate.isfirst
+    t_gvd := table.new(f_table_position(i_dashboard_pos), 5, 20, border_width=1, border_color=C_BORDER)
+    last_pos := i_dashboard_pos
+    last_size := i_dashboard_size
+
+// =============================================================================
+// TYPES & METHODS
+// =============================================================================
+type MarketData
+    string symbol
+    bool enabled
+    bool is_perp
+    float price
+    float volume
+    float usd_volume
+    float pressure_pct
+
+type VolumeAnalytics
+    float spot_total
+    float perp_total
+    float global_usd
+    float intensity_index
+
+method fetch_data(MarketData this, string timeframe_str) =>
+    if this.enabled
+        [raw_close, raw_vol] = request.security(this.symbol, timeframe_str, [close, volume], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        this.price := nz(raw_close, nz(this.price, 0.0))
+        this.volume := nz(raw_vol, 0.0)
+        this.usd_volume := this.price * this.volume
+    this
+
+method fetch_data_cme(MarketData this, string timeframe_str) =>
+    if this.enabled
+        [raw_close, raw_vol] = request.security(this.symbol, timeframe_str, [close, volume], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        this.price := nz(raw_close, nz(this.price, 0.0))
+        bool is_weekend = dayofweek == dayofweek.saturday or dayofweek == dayofweek.sunday
+        bool volume_frozen = nz(raw_vol, 0.0) == nz(this.volume, -1.0) and nz(raw_vol, 0.0) > 0
+        this.volume := (is_weekend or volume_frozen) ? 0.0 : nz(raw_vol, 0.0)
+        this.usd_volume := this.price * this.volume
+    this
+
+method normalize(MarketData this, float baseline, float multiplier = 1.0) =>
+    this.usd_volume := this.usd_volume * multiplier
+    this
+
+method calc_pressure(MarketData this, int sma_len) =>
+    float baseline = ta.sma(this.usd_volume, sma_len)
+    float pct = baseline > 0.0 ? (this.usd_volume / baseline) * 50.0 : 0.0
+    this.pressure_pct := this.volume == 0.0 ? 0.0 : math.min(100.0, math.max(0.0, pct))
+    this
+
+method format_price(MarketData this) =>
+    this.price == 0.0 ? "N/A" : str.tostring(this.price, format.mintick)
+
+method format_volume(MarketData this) =>
+    float abs_v = math.abs(this.usd_volume)
+    abs_v >= 1000000000.0 ? str.format("{0,number,#.##}B", this.usd_volume / 1000000000.0) :
+     abs_v >= 1000000.0 ? str.format("{0,number,#.##}M", this.usd_volume / 1000000.0) :
+     abs_v >= 1000.0 ? str.format("{0,number,#.##}K", this.usd_volume / 1000.0) :
+     str.format("{0,number,#.##}", this.usd_volume)
+
+method get_pressure_color(MarketData this) =>
+    clr.fromMultiStepGradient(this.pressure_pct, p_steps, p_colors, "oklch")
+
+method get_pressure_gauge(MarketData this) =>
+    int filled = int(math.round((this.pressure_pct / 100.0) * 10.0))
+    string bar = ""
+    for i = 0 to 9
+        bar += i < filled ? "█" : "░"
+    bar
+
+method render_table_row(MarketData this, table tbl, int row, string exchange_name, int w1, int w2, int w3, int w4, int w5, string font_sz) =>
+    if this.enabled
+        color cp = this.get_pressure_color()
+        table.cell(tbl, 0, row, exchange_name, text_color=C_TEXT, width=w1, text_halign=text.align_left, text_size=font_sz, bgcolor=C_BG)
+        table.cell(tbl, 1, row, this.format_price(), text_color=C_TEXT, width=w2, text_halign=text.align_right, text_size=font_sz, bgcolor=C_BG)
+        table.cell(tbl, 2, row, this.format_volume(), text_color=C_TEXT, width=w3, text_halign=text.align_right, text_size=font_sz, bgcolor=C_BG)
+        table.cell(tbl, 3, row, this.get_pressure_gauge(), text_color=cp, width=w4, text_halign=text.align_center, text_size=font_sz, bgcolor=C_BG)
+        table.cell(tbl, 4, row, str.tostring(math.round(this.pressure_pct)) + "%", text_color=cp, width=w5, text_halign=text.align_right, text_size=font_sz, bgcolor=C_BG, text_font_family=font.family_monospace)
+        true
+    else
+        false
+
+method calc_intensity(VolumeAnalytics this, float delta, float total, float dom_pct, bool distribution_zone, bool div_active) =>
+    float dom_adjusted = distribution_zone and div_active ? -100.0 : dom_pct
+    this.intensity_index := distribution_zone and div_active ? 100.0 : 50.0 + (math.abs(dom_adjusted) / 2)
+    this
+
+method format_ui(VolumeAnalytics this) =>
+    float abs_v = math.abs(this.global_usd)
+    abs_v >= 1000000000.0 ? str.format("{0,number,#.##}B", this.global_usd / 1000000000.0) :
+     abs_v >= 1000000.0 ? str.format("{0,number,#.##}M", this.global_usd / 1000000.0) :
+     abs_v >= 1000.0 ? str.format("{0,number,#.##}K", this.global_usd / 1000.0) :
+     str.format("{0,number,#.##}", this.global_usd)
+
+// =============================================================================
+// DYNAMIC PARAMETERS & DATA FETCHING
+// =============================================================================
+i_sma_len = 50
+i_alma_len = 9
+i_alma_offset = 0.85
+i_alma_sigma = 6.0
+i_wave_smooth = 20
+i_zscore_length = 200
+i_show_agg_power = true
+
+base_coin = syminfo.basecurrency
+is_meme_coin = base_coin == "PEPE" or base_coin == "SHIB" or base_coin == "BONK" or base_coin == "FLOKI" or base_coin == "WIF" or base_coin == "LUNC" or base_coin == "XEC"
+perp_prefix = is_meme_coin ? "1000" : ""
+
+var binance_perp = MarketData.new("BINANCE:" + perp_prefix + base_coin + "USDT.P", true, true, 0.0, 0.0, 0.0, 0.0)
+var binance_spot = MarketData.new("BINANCE:" + base_coin + "USDT", true, false, 0.0, 0.0, 0.0, 0.0)
+var bybit_perp = MarketData.new("BYBIT:" + perp_prefix + base_coin + "USDT.P", true, true, 0.0, 0.0, 0.0, 0.0)
+var bybit_spot = MarketData.new("BYBIT:" + base_coin + "USDT", true, false, 0.0, 0.0, 0.0, 0.0)
+var okx_perp = MarketData.new("OKX:" + base_coin + "USDT.P", true, true, 0.0, 0.0, 0.0, 0.0)
+var okx_spot = MarketData.new("OKX:" + base_coin + "USDT", true, false, 0.0, 0.0, 0.0, 0.0)
+var coinbase_spot = MarketData.new("COINBASE:" + base_coin + "USD", true, false, 0.0, 0.0, 0.0, 0.0)
+var cme_perp = MarketData.new("CME:" + base_coin + "1!", true, true, 0.0, 0.0, 0.0, 0.0)
+
+binance_perp.fetch_data(timeframe.period)
+binance_spot.fetch_data(timeframe.period)
+bybit_perp.fetch_data(timeframe.period)
+bybit_spot.fetch_data(timeframe.period)
+okx_perp.fetch_data(timeframe.period)
+okx_spot.fetch_data(timeframe.period)
+coinbase_spot.fetch_data(timeframe.period)
+cme_perp.fetch_data_cme(timeframe.period)
+
+bp_sma = ta.sma(binance_perp.usd_volume, i_sma_len)
+bs_sma = ta.sma(binance_spot.usd_volume, i_sma_len)
+op_sma = ta.sma(okx_perp.usd_volume, i_sma_len)
+os_sma = ta.sma(okx_spot.usd_volume, i_sma_len)
+baseline_sma = bp_sma > 0.0 ? bp_sma : bs_sma
+okx_perp_mult = op_sma > 0.0 ? (baseline_sma / op_sma) : 1.0
+okx_spot_mult = (os_sma > 0.0 and bs_sma > 0.0) ? (bs_sma / os_sma) : 1.0
+okx_perp.normalize(baseline_sma, okx_perp_mult)
+okx_spot.normalize(baseline_sma, okx_spot_mult)
+
+binance_perp.calc_pressure(i_sma_len)
+binance_spot.calc_pressure(i_sma_len)
+bybit_perp.calc_pressure(i_sma_len)
+bybit_spot.calc_pressure(i_sma_len)
+okx_perp.calc_pressure(i_sma_len)
+okx_spot.calc_pressure(i_sma_len)
+coinbase_spot.calc_pressure(i_sma_len)
+cme_perp.calc_pressure(i_sma_len)
+
+var analytics = VolumeAnalytics.new(0.0, 0.0, 0.0, 50.0)
+analytics.spot_total := nz(binance_spot.usd_volume, 0.0) + nz(bybit_spot.usd_volume, 0.0) + nz(okx_spot.usd_volume, 0.0) + nz(coinbase_spot.usd_volume, 0.0)
+analytics.perp_total := nz(binance_perp.usd_volume, 0.0) + nz(bybit_perp.usd_volume, 0.0) + nz(okx_perp.usd_volume, 0.0) + nz(cme_perp.usd_volume, 0.0)
+analytics.global_usd := analytics.spot_total + analytics.perp_total
+
+spot_base_vol = close > 0 ? (analytics.spot_total / close) : 0.0
+perp_base_vol = close > 0 ? (analytics.perp_total / close) : 0.0
+global_base_vol = spot_base_vol + perp_base_vol
+
+rng = high - low
+flux_positive_fraction = rng > 0 ? (close - low) / rng : 0.5
+flux_negative_fraction = rng > 0 ? (high - close) / rng : 0.5
+flux_positive = global_base_vol * flux_positive_fraction
+flux_negative = global_base_vol * flux_negative_fraction
+delta_vol = flux_positive - flux_negative
+
+smoothed_delta = ta.alma(delta_vol, i_alma_len, i_alma_offset, i_alma_sigma)
+smoothed_total = ta.alma(global_base_vol, i_alma_len, i_alma_offset, i_alma_sigma)
+dom_pct_raw = smoothed_total > 0 ? (smoothed_delta / smoothed_total) * 100 : 0
+
+// =============================================================================
+// LOGNORMAL PERCENTILE ENGINE (DUAL CLIMAX)
+// =============================================================================
+float ln_global_vol = math.log(math.max(global_base_vol, 1.0))
+float ln_vol_avg = ta.sma(ln_global_vol, i_zscore_length)
+float ln_vol_std = ta.stdev(ln_global_vol, i_zscore_length)
+float vol_zscore = ln_vol_std > 0 ? (ln_global_vol - ln_vol_avg) / ln_vol_std : 0.0
+float climax_vol_prob = err.cdf(vol_zscore)
+
+f_calc_zscore(float data, int length) =>
+    float mean = ta.sma(data, length)
+    float stdev = ta.stdev(data, length)
+    stdev > 0 ? (data - mean) / stdev : 0.0
+
+float delta_zscore = f_calc_zscore(delta_vol, i_zscore_length)
+float climax_delta_prob = err.cdf(math.abs(delta_zscore))
+
+// =============================================================================
+// STATISTICAL CORE: NATIVE FOOTPRINT & ABSORPTION
+// =============================================================================
+footprint req_fp = i_use_fp ? request.footprint(100, 70) : na
+float fp_delta = not na(req_fp) ? req_fp.delta() : na
+float signal_delta = (i_use_fp and not na(fp_delta)) ? fp_delta : delta_vol
+
+bool fp_is_positive = signal_delta > 0
+bool fp_is_negative = signal_delta < 0
+bool is_high_effort = climax_vol_prob >= 0.90 or climax_delta_prob >= 0.95
+
+bool bull_absorb = is_high_effort and close < open and fp_is_positive
+bool bear_absorb = is_high_effort and close > open and fp_is_negative
+
+// =============================================================================
+// MULTI-TF LTF LOGIC
+// =============================================================================
+ltf1_tf = (timeframe.period == "W" ? "D" : timeframe.period == "D" ? "240" : timeframe.period == "240" ? "60" : timeframe.period == "60" ? "15" : timeframe.period == "15" ? "5" : "5")
+ltf2_tf = (timeframe.period == "W" ? "240" : timeframe.period == "D" ? "60" : timeframe.period == "240" ? "15" : timeframe.period == "60" ? "5" : timeframe.period == "15" ? "1" : "1")
+
+[ltf1_c, ltf1_h, ltf1_l, ltf1_v, ltf1_atr_r] = request.security(syminfo.tickerid, ltf1_tf, [close, high, low, volume, ta.atr(14)], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+[ltf2_c, ltf2_h, ltf2_l, ltf2_v, ltf2_atr_r] = request.security(syminfo.tickerid, ltf2_tf, [close, high, low, volume, ta.atr(14)], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+f_ltf_intensity(float c, float h, float l, float v, float atr_r, int smooth_len) =>
+    float rng_v    = nz(h, c) - nz(l, c)
+    float pos_frac = rng_v > 0 ? (nz(c) - nz(l)) / rng_v : 0.5
+    float usd_v    = nz(v, 0.0) * nz(c, close)
+    float d_raw    = usd_v * (pos_frac * 2.0 - 1.0)
+    float sm_d     = ta.ema(d_raw, smooth_len)
+    float sm_t     = ta.ema(usd_v, smooth_len)
+    float dom      = sm_t > 0 ? (sm_d / sm_t) * 100.0 : 0.0
+    float inten    = 50.0 + math.abs(dom) / 2.0
+    float avg_a    = ta.sma(nz(atr_r), 50)
+    bool  squeezed = avg_a > 0 and nz(atr_r) < avg_a * 0.85
+    [inten, dom >= 0.0, squeezed]
+
+[ltf1_intensity, ltf1_is_long, ltf1_squeezed] = f_ltf_intensity(ltf1_c, ltf1_h, ltf1_l, ltf1_v, ltf1_atr_r, 9)
+[ltf2_intensity, ltf2_is_long, ltf2_squeezed] = f_ltf_intensity(ltf2_c, ltf2_h, ltf2_l, ltf2_v, ltf2_atr_r, 9)
+
+ltf1_growing = ltf1_intensity > nz(ltf1_intensity[1], 50.0)
+ltf2_growing = ltf2_intensity > nz(ltf2_intensity[1], 50.0)
+
+spot_wave = ta.ema(analytics.spot_total, i_wave_smooth)
+perp_wave = ta.ema(analytics.perp_total, i_wave_smooth)
+distribution_zone = perp_wave > spot_wave
+analytics.calc_intensity(smoothed_delta, smoothed_total, dom_pct_raw, distribution_zone, false)
+
+combined_power = (analytics.intensity_index + ltf1_intensity + ltf2_intensity) / 3.0
+var float prev_analytics_intensity = 50.0
+curr_growing   = analytics.intensity_index > prev_analytics_intensity
+prev_analytics_intensity := analytics.intensity_index
+
+all_growing    = curr_growing and ltf1_growing and ltf2_growing
+all_long       = dom_pct_raw >= 0.0 and ltf1_is_long and ltf2_is_long
+all_short      = dom_pct_raw < 0.0 and not ltf1_is_long and not ltf2_is_long
+
+agg_ignition   = combined_power > 80.0 and all_growing
+agg_active     = not agg_ignition and combined_power > 60.0
+
+f_build_balance_bar(float dom) =>
+    int filled = math.round(math.abs(dom) / 10)
+    filled := math.max(0, math.min(10, filled))
+    string left_side = ""
+    string right_side = ""
+    if dom <= -10
+        for i = 1 to 10
+            left_side := left_side + (i <= (10 - filled) ? "░" : "█")
+        for i = 1 to 10
+            right_side := right_side + "░"
+    else if dom >= 10
+        for i = 1 to 10
+            left_side := left_side + "░"
+        for i = 1 to 10
+            right_side := right_side + (i <= filled ? "█" : "░")
+    else
+        for i = 1 to 10
+            left_side := left_side + "░"
+            right_side := right_side + "░"
+    "|" + left_side + " | " + right_side + "|"
+
+// =============================================================================
+// ALERT SYSTEM
+// =============================================================================
+f_extract_exchange() =>
+    string full_market = syminfo.tickerid
+    int colon_pos = str.pos(full_market, ":")
+    colon_pos >= 0 ? str.substring(full_market, 0, colon_pos) : full_market
+
+f_tf_sync_count() =>
+    int count = 1
+    if ltf1_growing
+        count += 1
+    if ltf2_growing
+        count += 1
+    count
+
+f_alert_message(string format, string signal_type) =>
+    string exchange = f_extract_exchange()
+    string symbol = syminfo.basecurrency + syminfo.currency
+    string tf = timeframe.period
+    string price_str = i_payload_price ? str.tostring(close, format.mintick) : "N/A"
+    string agg_power_str = i_payload_agg_power ? str.tostring(math.round(combined_power)) + "% (" + str.tostring(f_tf_sync_count()) + "/3 TF Sync)" : "N/A"
+    string global_vol_str = i_payload_global_vol ? analytics.format_ui() + " USD" : "N/A"
+
+    string msg = ""
+    if format == "JSON"
+        string json_template = "{\"indicator\":\"Episode 3 \\\"Balance\\\"\",\"code\":\"E3:B\",\"exchange\":\"" + exchange + "\",\"symbol\":\"" + symbol + "\",\"timeframe\":\"" + tf + "\""
+        if i_payload_price
+            json_template := json_template + ",\"price\":" + str.tostring(close)
+        if i_payload_agg_power
+            json_template := json_template + ",\"aggregated_power\":" + str.tostring(math.round(combined_power, 1)) + ",\"tf_sync\":" + str.tostring(f_tf_sync_count())
+        if i_payload_global_vol
+            json_template := json_template + ",\"global_volume_usd\":\"" + analytics.format_ui() + "\""
+        json_template := json_template + ",\"signal\":\"" + signal_type + "\"}"
+        msg := json_template
+    else
+        string text_template = "[Episode 3 \"Balance\" | E3:B]\n"
+        text_template := text_template + "Exchange: " + exchange + "\n"
+        text_template := text_template + "Symbol: " + symbol + "\n"
+        text_template := text_template + "Timeframe: " + tf + "\n"
+        if i_payload_price
+            text_template := text_template + "Price: " + price_str + "\n"
+        if i_payload_agg_power
+            text_template := text_template + "Aggregated Power: " + agg_power_str + "\n"
+        if i_payload_global_vol
+            text_template := text_template + "Total Global Volume: " + global_vol_str + "\n"
+        text_template := text_template + "Signal: " + signal_type
+        msg := text_template
+    msg
+
+trigger_climax_vol = climax_vol_prob >= (i_thresh_climax_vol / 100.0)
+trigger_climax_delta = climax_delta_prob >= (i_thresh_climax_delta / 100.0)
+trigger_flow_cross = math.abs(dom_pct_raw) >= i_thresh_flow_cross
+
+absorb_trigger = i_trigger_absorb and (bull_absorb or bear_absorb)
+ignition_trigger = i_trigger_ignition and agg_ignition
+climax_vol_trigger = i_trigger_climax_vol and trigger_climax_vol
+climax_delta_trigger = i_trigger_climax_delta and trigger_climax_delta
+flow_cross_trigger = i_trigger_flow_cross and trigger_flow_cross
+
+any_trigger = absorb_trigger or ignition_trigger or climax_vol_trigger or climax_delta_trigger or flow_cross_trigger
+
+f_signal_type() =>
+    string sig = "Unknown"
+    if bull_absorb
+        sig := "Bullish Absorption"
+    else if bear_absorb
+        sig := "Bearish Absorption"
+    else if agg_ignition
+        sig := "Ignition"
+    else if trigger_climax_vol
+        sig := "Climax Volume"
+    else if trigger_climax_delta
+        sig := "Climax Delta"
+    else if trigger_flow_cross
+        sig := dom_pct_raw > 0 ? "Flow Cross Bull" : "Flow Cross Bear"
+    sig
+
+alert_message = f_alert_message(i_alert_format, f_signal_type())
+
+alertcondition(absorb_trigger, title="E3:B Absorption", message="Absorption signal triggered")
+alertcondition(ignition_trigger, title="E3:B Ignition", message="Ignition state triggered")
+alertcondition(climax_vol_trigger, title="E3:B Climax Volume", message="Volume climax percentile threshold reached")
+alertcondition(climax_delta_trigger, title="E3:B Climax Delta", message="Delta climax percentile threshold reached")
+alertcondition(flow_cross_trigger, title="E3:B Flow Cross", message="Flow intensity balance exit detected")
+
+if barstate.islast and any_trigger
+    alert(alert_message)
+
+// =============================================================================
+// DYNAMIC DASHBOARD RENDERING
+// =============================================================================
+if barstate.islast
+    if not na(t_gvd) and (i_dashboard_pos != last_pos or i_dashboard_size != last_size)
+        table.delete(t_gvd)
+        t_gvd := table.new(f_table_position(i_dashboard_pos), 5, 20, border_width=1, border_color=C_BORDER)
+        last_pos := i_dashboard_pos
+        last_size := i_dashboard_size
+
+if barstate.islast and not na(t_gvd)
+    table.clear(t_gvd, 0, 0)
+    string sz = i_dashboard_size == "Auto" ? "Normal" : i_dashboard_size
+    int w1 = sz == "Tiny" ? 4 : sz == "Small" ? 6 : sz == "Large" ? 12 : 8
+    int w2 = sz == "Tiny" ? 4 : sz == "Small" ? 6 : sz == "Large" ? 12 : 8
+    int w3 = sz == "Tiny" ? 5 : sz == "Small" ? 7 : sz == "Large" ? 14 : 10
+    int w4 = sz == "Tiny" ? 5 : sz == "Small" ? 7 : sz == "Large" ? 14 : 9
+    int w5 = sz == "Tiny" ? 2 : sz == "Small" ? 3 : sz == "Large" ? 6 : 4
+    string font_sz = sz == "Tiny" ? size.tiny : sz == "Small" ? size.small : sz == "Large" ? size.large : size.normal
+
+    if i_show_dashboard
+        if not i_collapse
+            table.cell(t_gvd, 0, 0, "Exchange", text_color=C_TEXT_MUTED, bgcolor=C_BG, width=w1, text_halign=text.align_left, text_size=font_sz)
+            table.cell(t_gvd, 1, 0, "Price", text_color=C_TEXT_MUTED, bgcolor=C_BG, width=w2, text_halign=text.align_right, text_size=font_sz)
+            table.cell(t_gvd, 2, 0, "Vol (USD)", text_color=C_TEXT_MUTED, bgcolor=C_BG, width=w3, text_halign=text.align_center, text_size=font_sz)
+            table.cell(t_gvd, 3, 0, "Pressure", text_color=C_TEXT_MUTED, bgcolor=C_BG, width=w4, text_halign=text.align_center, text_size=font_sz)
+            table.cell(t_gvd, 4, 0, "%", text_color=C_TEXT_MUTED, bgcolor=C_BG, width=w5, text_halign=text.align_right, text_size=font_sz, text_font_family=font.family_monospace)
+
+        int row = 0
+        if i_collapse
+            row := 0
+        else
+            if binance_perp.render_table_row(t_gvd, row + 1, "Binance Perp", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if binance_spot.render_table_row(t_gvd, row + 1, "Binance Spot", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if bybit_perp.render_table_row(t_gvd, row + 1, "Bybit Perp", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if bybit_spot.render_table_row(t_gvd, row + 1, "Bybit Spot", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if okx_perp.render_table_row(t_gvd, row + 1, "OKX Perp", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if okx_spot.render_table_row(t_gvd, row + 1, "OKX Spot", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if coinbase_spot.render_table_row(t_gvd, row + 1, "Coinbase Spot", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+            if cme_perp.render_table_row(t_gvd, row + 1, "CME Perp", w1, w2, w3, w4, w5, font_sz)
+                row += 1
+
+            row += 1
+            table.cell(t_gvd, 0, row, "Total Global Volume", text_color=C_TEXT, bgcolor=color.new(color.blue, 85), width=w1, text_halign=text.align_left, text_size=font_sz)
+            table.cell(t_gvd, 1, row, "-", text_color=C_TEXT_MUTED, bgcolor=color.new(color.blue, 85), width=w2, text_halign=text.align_right, text_size=font_sz)
+            table.cell(t_gvd, 2, row, analytics.format_ui(), text_color=C_TEXT, bgcolor=color.new(color.blue, 85), width=w3, text_halign=text.align_right, text_size=font_sz, text_font_family=font.family_monospace)
+            table.cell(t_gvd, 3, row, "-", text_color=C_TEXT_MUTED, bgcolor=color.new(color.blue, 85), width=w4, text_halign=text.align_center, text_size=font_sz)
+            table.cell(t_gvd, 4, row, "-", text_color=C_TEXT_MUTED, bgcolor=color.new(color.blue, 85), width=w5, text_halign=text.align_right, text_size=font_sz)
+
+        row += 1
+        string bar_str = f_build_balance_bar(dom_pct_raw)
+
+        color bg_bear_weak = color.new(C_BEAR, 55)
+        color bg_bull_weak = color.new(C_BULL, 55)
+
+        color flow_status_col = C_NEUTRAL
+        if dom_pct_raw <= -10
+            flow_status_col := clr.fromGradient(math.abs(dom_pct_raw), 10.0, 100.0, bg_bear_weak, C_BEAR, "oklch")
+        else if dom_pct_raw >= 10
+            flow_status_col := clr.fromGradient(dom_pct_raw, 10.0, 100.0, bg_bull_weak, C_BULL, "oklch")
+
+        string flow_status = dom_pct_raw <= -10 ? "- " + str.tostring(math.round(analytics.intensity_index)) + "%" :
+                             dom_pct_raw >= 10 ? "+ " + str.tostring(math.round(analytics.intensity_index)) + "%" : "Balance"
+
+        table.merge_cells(t_gvd, 0, row, 1, row)
+        table.cell(t_gvd, 0, row, "Volume Flow Intensity", text_color=C_TEXT, bgcolor=C_BG, text_halign=text.align_left, text_size=font_sz)
+        table.merge_cells(t_gvd, 2, row, 3, row)
+        table.cell(t_gvd, 2, row, bar_str, text_color=flow_status_col, bgcolor=C_BG, text_halign=text.align_center, text_size=font_sz)
+        table.cell(t_gvd, 4, row, flow_status, text_color=flow_status_col, bgcolor=C_BG, text_halign=text.align_right, text_size=font_sz, text_font_family=font.family_monospace)
+
+        row += 1
+        float climax_vol_pct = climax_vol_prob * 100.0
+        int climax_vol_filled = math.max(0, math.min(20, int(math.round(climax_vol_pct / 5.0))))
+        string climax_vol_bar = ""
+        for i = 0 to 19
+            climax_vol_bar += i < climax_vol_filled ? "█" : "░"
+
+        color climax_vol_col = dom_pct_raw < 0 ?
+             clr.fromGradient(math.max(50.0, climax_vol_pct), 50.0, 100.0, bg_bear_weak, C_BEAR, "oklch") :
+             clr.fromGradient(math.max(50.0, climax_vol_pct), 50.0, 100.0, bg_bull_weak, C_BULL, "oklch")
+
+        table.merge_cells(t_gvd, 2, row, 3, row)
+        table.cell(t_gvd, 0, row, "Climax Percentile (Volume)", text_color=C_TEXT, bgcolor=C_BG, text_halign=text.align_left, text_size=font_sz)
+        table.cell(t_gvd, 1, row, "", text_color=C_TEXT, bgcolor=C_BG, text_halign=text.align_right, text_size=font_sz)
+        table.cell(t_gvd, 2, row, climax_vol_bar, text_color=climax_vol_col, bgcolor=C_BG, text_halign=text.align_center, text_size=font_sz)
+        table.cell(t_gvd, 4, row, str.tostring(math.round(climax_vol_pct)) + "%", text_color=climax_vol_col, bgcolor=C_BG, text_halign=text.align_right, text_size=font_sz, text_font_family=font.family_monospace)
+
+        row += 1
+        float climax_delta_pct = climax_delta_prob * 100.0
+        int climax_delta_filled = math.max(0, math.min(20, int(math.round(climax_delta_pct / 5.0))))
+        string climax_delta_bar = ""
+        for i = 0 to 19
+            climax_delta_bar += i < climax_delta_filled ? "█" : "░"
+
+        color climax_delta_col = delta_vol < 0 ?
+             clr.fromGradient(math.max(50.0, climax_delta_pct), 50.0, 100.0, bg_bear_weak, C_BEAR, "oklch") :
+             clr.fromGradient(math.max(50.0, climax_delta_pct), 50.0, 100.0, bg_bull_weak, C_BULL, "oklch")
+
+        table.merge_cells(t_gvd, 2, row, 3, row)
+        table.cell(t_gvd, 0, row, "Climax Percentile (Delta)", text_color=C_TEXT, bgcolor=C_BG, text_halign=text.align_left, text_size=font_sz)
+        table.cell(t_gvd, 1, row, "", text_color=C_TEXT, bgcolor=C_BG, text_halign=text.align_right, text_size=font_sz)
+        table.cell(t_gvd, 2, row, climax_delta_bar, text_color=climax_delta_col, bgcolor=C_BG, text_halign=text.align_center, text_size=font_sz)
+        table.cell(t_gvd, 4, row, str.tostring(math.round(climax_delta_pct)) + "%", text_color=climax_delta_col, bgcolor=C_BG, text_halign=text.align_right, text_size=font_sz, text_font_family=font.family_monospace)
+
+        if i_show_agg_power
+            row += 1
+            string sync_str     = all_growing ? (all_long ? " >>>" : all_short ? " <<<" : " ▲") : curr_growing ? " ▲" : " ▼"
+            string agg_val_str  = str.tostring(math.round(combined_power)) + "%" + sync_str
+            string agg_status   = ""
+            color  agg_col      = C_NEUTRAL
+
+            if agg_ignition
+                agg_status  := "IGNITION"
+                agg_col     := all_long ? C_BULL : C_BEAR
+            else if agg_active
+                agg_status  := all_long ? "ACTIVE ▲" : all_short ? "ACTIVE ▼" : "ACTIVE"
+                agg_col     := all_long ? color.new(C_BULL, 20) : all_short ? color.new(C_BEAR, 20) : color.yellow
+            else
+                agg_status  := "Idle"
+                agg_col     := C_TEXT_MUTED
+
+            table.merge_cells(t_gvd, 0, row, 1, row)
+            table.cell(t_gvd, 0, row, "Aggregated Power (3-TF)", text_color=C_TEXT, bgcolor=C_BG, text_halign=text.align_left, text_size=font_sz)
+            table.merge_cells(t_gvd, 2, row, 3, row)
+            table.cell(t_gvd, 2, row, agg_val_str, text_color=agg_col, bgcolor=C_BG, text_halign=text.align_center, text_size=font_sz, text_font_family=font.family_monospace)
+            table.cell(t_gvd, 4, row, agg_status, text_color=agg_col, bgcolor=C_BG, text_halign=text.align_right, text_size=font_sz, text_font_family=font.family_monospace)

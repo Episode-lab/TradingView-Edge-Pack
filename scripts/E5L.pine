@@ -1,0 +1,535 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Dev0880 / Episode Lab
+//@version=6
+// Institutional Liquidity Density using Global Aggregate Volume and Log-Normal CDF normalization.
+indicator("Episode 5: Liquidity Density", "E5LD", overlay=true, max_boxes_count=450, max_labels_count=50, max_bars_back=500)
+
+import liquid-trader/ErrorFunctions/3 as err
+import TradingView/Color/2 as clr
+
+// ══════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+string GRP_UI    = "UI"
+string GRP_STY   = "Styles"
+string GRP_LIQ   = "Liquidity Zones"
+string GRP_DECAY = "Time Decay"
+string GRP_PERF  = "Performance"
+string GRP_FP    = "Footprint"
+
+string i_ui_mode     = input.string("High", "Detail Level", options=["High", "Standard"], group=GRP_UI)
+string i_dash_pos    = input.string("Top Right", "Dashboard Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=GRP_UI)
+string i_tracker_sz  = input.string("Small", "Tracker Size", options=["Small", "Normal", "Large"], group=GRP_UI)
+bool   i_show_track  = input.bool(true, "Show Tracker", group=GRP_UI)
+
+color i_col_long   = input.color(#00E676, "Long Liq", group=GRP_STY)
+color i_col_short  = input.color(#FF1744, "Short Liq", group=GRP_STY)
+color i_col_absorb = input.color(#FFD700, "Absorption", group=GRP_STY)
+color i_col_loaded = input.color(#5B4BFF, "Loaded", group=GRP_STY)
+
+bool i_show_zones    = input.bool(true, "Show Zones", group=GRP_LIQ)
+int  i_pivot_left    = input.int(15, "Pivot Left", minval=5, maxval=50, group=GRP_LIQ)
+int  i_pivot_right   = input.int(5, "Pivot Right", minval=2, maxval=20, group=GRP_LIQ)
+int  i_project_bars  = input.int(20, "Forward Projection Bars", minval=1, maxval=500, group=GRP_LIQ)
+int  i_render_back   = input.int(0, "Render Back Bars", minval=-10, maxval=20, group=GRP_LIQ)
+bool i_lev_100x      = input.bool(true, "100x (1%)", group=GRP_LIQ, inline="lev1")
+bool i_lev_50x       = input.bool(true, "50x (2%)", group=GRP_LIQ, inline="lev1")
+bool i_lev_25x       = input.bool(true, "25x (4%)", group=GRP_LIQ, inline="lev2")
+bool i_lev_10x       = input.bool(false, "10x (10%)", group=GRP_LIQ, inline="lev2")
+int i_decay_start = input.int(100, "Fade Start (bars)", minval=1, group=GRP_DECAY)
+int i_decay_span  = input.int(200, "Fade Span (bars)", minval=1, group=GRP_DECAY)
+
+int i_max_zones   = input.int(100, "Max Active Zones", minval=50, maxval=450, group=GRP_PERF)
+int i_max_age     = input.int(1500, "Max Zone Age (bars)", minval=100, group=GRP_PERF)
+
+string i_block_mode = input.string("Synthetic", "Block Mode", options=["Synthetic", "Real"], group=GRP_FP)
+bool   i_use_fp     = input.bool(false, "Use Native Footprint", group=GRP_FP, tooltip="Uses native footprint data. Requires a paid TradingView plan. If disabled, the script uses aggregate volume.")
+int i_fp_bins = input.int(100, "Footprint Bins", minval=10, maxval=500, group=GRP_FP)
+
+string GRP_HTF = "HTF Filter"
+int    i_alma_len     = input.int(30, "ALMA Confirmation Length", minval=5, maxval=100, group=GRP_HTF)
+int    i_htf_alma_len = input.int(50, "HTF ALMA Length", minval=10, maxval=200, group=GRP_HTF)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TYPES
+// ══════════════════════════════════════════════════════════════════════════════
+
+type LiqZone
+    int    origin_bar
+    int    leverage
+    bool   is_short
+    float  top
+    float  bottom
+    float  mid
+    string state
+    int    state_bar
+    float  vol
+    float  delta
+    float  density
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STORAGE
+// ══════════════════════════════════════════════════════════════════════════════
+
+var array<LiqZone> a_zones = array.new<LiqZone>()
+var array<box>     a_zone_boxes = array.new_box()
+var array<int>     a_selected_zones = array.new_int()
+var label          target_lbl = na
+var int            target_vector = 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// NATIVE FOOTPRINT ENGINE
+// ══════════════════════════════════════════════════════════════════════════════
+
+footprint req_fp = i_use_fp ? request.footprint(i_fp_bins, 70) : na
+
+float fp_vol = not na(req_fp) ? req_fp.total_volume() : na
+float fp_delta = not na(req_fp) ? req_fp.delta() : na
+
+float fp_vol_safe = nz(fp_vol, volume)
+float avg_vol     = ta.sma(volume, 50)
+float atr_val     = ta.atr(14)
+
+/// @function f_fetch_usd_volume
+/// @description Returns exchange USD volume aggregated on the active timeframe.
+/// @param symbol Exchange symbol.
+/// @returns float USD volume series.
+f_fetch_usd_volume(string symbol) =>
+    [symbol_close, symbol_vol] = request.security(symbol, timeframe.period, [close, volume], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+    str.contains(symbol, "OKX:") ? nz(symbol_vol, 0.0) : nz(symbol_close, 0.0) * nz(symbol_vol, 0.0)
+
+float binance_usd_vol = f_fetch_usd_volume("BINANCE:BTCUSDT")
+float bybit_usd_vol = f_fetch_usd_volume("BYBIT:BTCUSDT")
+float okx_usd_vol = f_fetch_usd_volume("OKX:BTCUSDT")
+float coinbase_usd_vol = f_fetch_usd_volume("COINBASE:BTCUSD")
+float global_usd_vol = binance_usd_vol + bybit_usd_vol + okx_usd_vol + coinbase_usd_vol
+float global_base_vol = close > 0 ? global_usd_vol / close : 0.0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// LOGNORMAL PROBABILITY ENGINE
+// ══════════════════════════════════════════════════════════════════════════════
+
+float source_vol = i_use_fp ? nz(fp_vol, volume) : global_base_vol
+float pivot_source_vol = i_use_fp ? nz(fp_vol[i_pivot_right], volume[i_pivot_right]) : nz(global_base_vol[i_pivot_right], 0.0)
+
+float ln_vol = math.log(math.max(source_vol, 1.0))
+float ln_avg = ta.sma(ln_vol, 500)
+float ln_std = ta.stdev(ln_vol, 500)
+
+float ln_pivot = math.log(math.max(pivot_source_vol, 1.0))
+float pivot_z_score = ln_std[i_pivot_right] > 0 ? (ln_pivot - ln_avg[i_pivot_right]) / ln_std[i_pivot_right] : 0.0
+float global_density = err.cdf(pivot_z_score) * 100.0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PIVOT ENGINE
+// ══════════════════════════════════════════════════════════════════════════════
+
+float ph = ta.pivothigh(high, i_pivot_left, i_pivot_right)
+float pl = ta.pivotlow(low, i_pivot_left, i_pivot_right)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ALMA FILTER + HTF AUTO-SELECT
+// ══════════════════════════════════════════════════════════════════════════════
+
+float alma = ta.alma(close, i_alma_len, 0.85, 6)
+float alma_dist = math.abs(close - alma) / atr_val
+bool  alma_valid = not na(alma) and alma_dist > 0.1
+
+/// @function f_htf_auto
+/// @description Returns the higher-timeframe string mapped from the active chart timeframe.
+/// @returns string Higher timeframe identifier.
+f_htf_auto() =>
+    switch timeframe.period
+        "1" => "5"
+        "3" => "15"
+        "5" => "15"
+        "15" => "60"
+        "30" => "60"
+        "60" => "240"
+        "120" => "240"
+        "240" => "D"
+        "D" => "W"
+        "1D" => "1W"
+        "W" => "M"
+        "1W" => "1M"
+        => "D"
+
+/// @function f_htf_name
+/// @description Formats a timeframe identifier for label output.
+/// @param tf Timeframe identifier.
+/// @returns string Display name for the timeframe.
+f_htf_name(string tf) =>
+    switch tf
+        "1" => "1m"
+        "5" => "5m"
+        "15" => "15m"
+        "60" => "1H"
+        "240" => "4H"
+        "D" => "1D"
+        "1D" => "1D"
+        "W" => "1W"
+        "1W" => "1W"
+        "M" => "1M"
+        "1M" => "1M"
+        => tf
+
+string htf_tf = f_htf_auto()
+string htf_name = f_htf_name(htf_tf)
+
+float htf_alma = request.security(syminfo.tickerid, htf_tf, ta.alma(close, i_htf_alma_len, 0.85, 6), lookahead=barmerge.lookahead_off)
+float htf_close = request.security(syminfo.tickerid, htf_tf, close, lookahead=barmerge.lookahead_off)
+int   htf_bias = htf_close > htf_alma ? 1 : htf_close < htf_alma ? -1 : 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// VSA DETECTION
+// ══════════════════════════════════════════════════════════════════════════════
+
+float rvol      = nz(avg_vol) > 0 ? fp_vol_safe / avg_vol : 0.0
+float bar_range = high - low
+bool  is_anom   = rvol >= 2.0
+bool  is_impulse   = is_anom and bar_range > atr_val * 1.0
+bool  is_absorb    = is_anom and bar_range <= atr_val * 0.8
+
+// ══════════════════════════════════════════════════════════════════════════════
+// COLORS
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// @function f_zone_color
+/// @description Returns the zone fill color for side and state.
+/// @param is_short True for short-side liquidity.
+/// @param st Zone state.
+/// @returns color Zone color.
+f_zone_color(bool is_short, string st) =>
+    st == "Absorption" ? i_col_absorb : st == "Loaded" ? i_col_loaded : st == "Testing" ? color.white : is_short ? i_col_short : i_col_long
+
+/// @function f_status_color
+/// @description Returns the tracker status color for a zone state.
+/// @param st Zone state.
+/// @returns color Status color.
+f_status_color(string st) =>
+    st == "Absorption" ? i_col_absorb : st == "Squeeze" ? color.red : st == "Loaded" ? i_col_loaded : color.white
+
+// ══════════════════════════════════════════════════════════════════════════════
+// FORMAT HELPERS
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// @function f_format_vol
+/// @description Formats a volume value using compact suffix notation.
+/// @param v Volume value.
+/// @returns string Formatted volume.
+f_format_vol(float v) =>
+    float av = math.abs(v)
+    av >= 1e9 ? str.tostring(v / 1e9, "#.##") + "B" : av >= 1e6 ? str.tostring(v / 1e6, "#.##") + "M" : av >= 1e3 ? str.tostring(v / 1e3, "#.##") + "K" : str.tostring(v, "#.##")
+
+/// @function f_format_delta
+/// @description Formats a delta value with sign-aware compact notation.
+/// @param d Delta value.
+/// @returns string Formatted delta.
+f_format_delta(float d) =>
+    string sign = d > 0 ? "+" : d < 0 ? "-" : ""
+    sign + f_format_vol(math.abs(d))
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ZONE CREATION
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// @function f_create_zone
+/// @description Creates or merges a liquidity zone from a confirmed pivot.
+/// @param pivot_price Confirmed pivot price.
+/// @param lev Leverage bucket.
+/// @param is_short True for short-side liquidity.
+/// @param d Liquidity density score.
+f_create_zone(float pivot_price, int lev, bool is_short, float d) =>
+    float liq_pct   = 1.0 / lev
+    float liq_price = is_short ? pivot_price * (1 + liq_pct) : pivot_price * (1 - liq_pct)
+    float ribbon    = math.max(syminfo.mintick * 2.0, atr_val * 0.1)
+    float z_top     = liq_price + ribbon * 0.5
+    float z_bot     = liq_price - ribbon * 0.5
+    int   origin    = bar_index - i_pivot_right
+    
+    bool merged = false
+    float merge_dist = atr_val * 0.5
+    if array.size(a_zones) > 0
+        for i = 0 to array.size(a_zones) - 1
+            LiqZone ex = array.get(a_zones, i)
+            if ex.leverage == lev and ex.is_short == is_short and math.abs(ex.mid - liq_price) <= merge_dist
+                ex.mid    := (ex.mid + liq_price) * 0.5
+                ex.top    := ex.mid + ribbon * 0.5
+                ex.bottom := ex.mid - ribbon * 0.5
+                ex.density := math.max(ex.density, d)
+                array.set(a_zones, i, ex)
+                merged := true
+                break
+    
+    if not merged
+        LiqZone z = LiqZone.new(origin, lev, is_short, z_top, z_bot, liq_price, "Magnet", na, 0.0, 0.0, d)
+        array.push(a_zones, z)
+    
+    while array.size(a_zones) > i_max_zones
+        array.shift(a_zones)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// CREATE ZONES ON PIVOT CONFIRMATION
+// ══════════════════════════════════════════════════════════════════════════════
+
+bool allow_10  = i_ui_mode == "High" and i_lev_10x
+bool allow_25  = i_ui_mode == "High" and i_lev_25x
+bool allow_50  = i_lev_50x
+bool allow_100 = i_lev_100x
+
+if i_show_zones
+    if not na(ph)
+        if allow_10
+            f_create_zone(ph, 10, true, global_density)
+        if allow_25
+            f_create_zone(ph, 25, true, global_density)
+        if allow_50
+            f_create_zone(ph, 50, true, global_density)
+        if allow_100
+            f_create_zone(ph, 100, true, global_density)
+    
+    if not na(pl)
+        if allow_10
+            f_create_zone(pl, 10, false, global_density)
+        if allow_25
+            f_create_zone(pl, 25, false, global_density)
+        if allow_50
+            f_create_zone(pl, 50, false, global_density)
+        if allow_100
+            f_create_zone(pl, 100, false, global_density)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ZONE UPDATE LOOP (State Machine + Extension + Invalidation)
+// ══════════════════════════════════════════════════════════════════════════════
+
+if array.size(a_zones) > 0 and i_show_zones
+    for i = array.size(a_zones) - 1 to 0 by 1
+        LiqZone z = array.get(a_zones, i)
+        int bars_ago = bar_index - z.origin_bar
+        
+        if bars_ago > i_max_age
+            array.remove(a_zones, i)
+        else
+            string prev_state = z.state
+            bool intersects = high >= z.bottom and low <= z.top
+            
+            if intersects
+                float current_vol = nz(fp_vol_safe, volume)
+                float bar_delta = (i_use_fp and not na(fp_delta)) ? fp_delta : (close > open ? current_vol : close < open ? -current_vol : 0.0)
+                
+                z.vol   := z.vol + current_vol
+                z.delta := z.delta + bar_delta
+                
+                if alma_valid
+                    if z.is_short and close < alma and htf_bias <= 0
+                        target_vector := -1
+                    else if not z.is_short and close > alma and htf_bias >= 0
+                        target_vector := 1
+                
+                if is_impulse
+                    z.state     := "Squeeze"
+                    z.state_bar := bar_index
+                else if is_absorb
+                    z.state     := "Absorption"
+                    z.state_bar := bar_index
+                else
+                    z.state := "Testing"
+            else
+                if z.vol == 0
+                    z.state := "Magnet"
+                else
+                    z.state := "Loaded"
+            
+            if z.state == "Squeeze" and not na(z.state_bar) and bar_index > z.state_bar
+                array.remove(a_zones, i)
+            else
+                if z.state != prev_state
+                    array.set(a_zones, i, z)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// FIND NEAREST ZONES FOR TRACKER
+// ══════════════════════════════════════════════════════════════════════════════
+
+int short1 = na
+int short2 = na
+int long1  = na
+int long2  = na
+float sd1  = na
+float sd2  = na
+float ld1  = na
+float ld2  = na
+
+if barstate.islast and i_show_zones
+    array.clear(a_selected_zones)
+    for i = 0 to array.size(a_zones) - 1
+        LiqZone z = array.get(a_zones, i)
+        if z.is_short and z.mid > close
+            float d = z.mid - close
+            if na(sd1) or d < sd1
+                sd2    := sd1
+                short2 := short1
+                sd1    := d
+                short1 := i
+            else if na(sd2) or d < sd2
+                sd2    := d
+                short2 := i
+        if not z.is_short and z.mid < close
+            float d = close - z.mid
+            if na(ld1) or d < ld1
+                ld2   := ld1
+                long2 := long1
+                ld1   := d
+                long1 := i
+            else if na(ld2) or d < ld2
+                ld2   := d
+                long2 := i
+
+    if not na(short2)
+        array.push(a_selected_zones, short2)
+    if not na(short1)
+        array.push(a_selected_zones, short1)
+    if not na(long1)
+        array.push(a_selected_zones, long1)
+    if not na(long2)
+        array.push(a_selected_zones, long2)
+
+    if array.size(a_selected_zones) > 1
+        for a = 0 to array.size(a_selected_zones) - 2
+            for b = a + 1 to array.size(a_selected_zones) - 1
+                int ia = array.get(a_selected_zones, a)
+                int ib = array.get(a_selected_zones, b)
+                float pa = array.get(a_zones, ia).mid
+                float pb = array.get(a_zones, ib).mid
+                if pb > pa
+                    array.set(a_selected_zones, a, ib)
+                    array.set(a_selected_zones, b, ia)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// RENDER ZONES (Right Side Projection)
+// ══════════════════════════════════════════════════════════════════════════════
+
+if barstate.islast and i_show_zones
+    if alma_valid
+        if target_vector == 1 and (close < alma or htf_bias < 0)
+            target_vector := 0  
+        else if target_vector == -1 and (close > alma or htf_bias > 0)
+            target_vector := 0  
+    else
+        target_vector := 0  
+    
+    if array.size(a_zone_boxes) > 0
+        for i = 0 to array.size(a_zone_boxes) - 1
+            box.delete(array.get(a_zone_boxes, i))
+        array.clear(a_zone_boxes)
+    
+    if not na(target_lbl)
+        label.delete(target_lbl)
+        target_lbl := na
+    
+    int cage_left  = last_bar_index - i_render_back
+    int cage_right = last_bar_index + i_project_bars
+    
+    for i = 0 to array.size(a_zones) - 1
+        LiqZone z = array.get(a_zones, i)
+        bool is_selected = false
+        for s = 0 to array.size(a_selected_zones) - 1
+            if array.get(a_selected_zones, s) == i
+                is_selected := true
+                break
+        
+        bool is_relevant = (z.is_short and z.mid > close) or (not z.is_short and z.mid < close)
+        if not is_relevant
+            continue
+
+        if i_block_mode == "Real" and not is_selected
+            continue
+        
+        color base_raw = f_zone_color(z.is_short, z.state)
+        float base_transp = color.t(base_raw)
+        color weak_col = color.new(base_raw, math.min(100, base_transp + 35))
+        color strong_col = color.new(base_raw, math.max(0, base_transp - 15))
+
+        color bg_col = clr.fromGradient(math.max(50.0, z.density), 50.0, 100.0, weak_col, strong_col, "oklch")
+
+        if target_vector == 1
+            bg_col := z.is_short ? color.new(base_raw, math.max(0, base_transp - 10)) : color.new(base_raw, math.min(100, base_transp + 25))
+        else if target_vector == -1
+            bg_col := z.is_short ? color.new(base_raw, math.min(100, base_transp + 25)) : color.new(base_raw, math.max(0, base_transp - 10))
+
+        color bd_col = color.new(bg_col, math.max(0, color.t(bg_col) - 20))
+        
+        string lbl = i_block_mode == "Real" ? str.tostring(z.mid, format.mintick) : str.tostring(z.leverage) + "x"
+        bool is_target = false
+        if target_vector == 1 and i == short1
+            is_target := true
+        else if target_vector == -1 and i == long1
+            is_target := true
+        
+        box b = box.new(cage_left, z.top, cage_right, z.bottom, bgcolor=bg_col, border_color=bd_col, border_width=1, text=lbl, text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+        array.push(a_zone_boxes, b)
+        
+        if i_block_mode == "Synthetic" and is_target and na(target_lbl)
+            int target_x = cage_right + 3
+            string htf_arrow = htf_bias > 0 ? "↑" : htf_bias < 0 ? "↓" : "→"
+            bool htf_aligned = (target_vector == 1 and htf_bias >= 0) or (target_vector == -1 and htf_bias <= 0)
+            color lbl_bg = htf_aligned ? color.new(color.orange, 20) : color.new(color.gray, 30)
+            string lbl_txt = "HD Zone " + htf_name + " " + htf_arrow
+            target_lbl := label.new(target_x, z.mid, lbl_txt, style=label.style_label_left, color=lbl_bg, textcolor=htf_aligned ? color.white : color.yellow, size=size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TRACKER TABLE
+// ══════════════════════════════════════════════════════════════════════════════
+
+tracker_pos = i_dash_pos == "Top Left" ? position.top_left : i_dash_pos == "Bottom Right" ? position.bottom_right : i_dash_pos == "Bottom Left" ? position.bottom_left : position.top_right
+var table tracker = table.new(tracker_pos, 6, 7, bgcolor=color.rgb(15, 15, 15), frame_width=1, frame_color=color.gray)
+
+if i_show_track and barstate.islast
+    table.clear(tracker, 0, 0)
+    string txt_sz = i_tracker_sz == "Small" ? size.small : i_tracker_sz == "Large" ? size.large : size.normal
+    
+    table.merge_cells(tracker, 0, 0, 5, 0)
+    table.cell(tracker, 0, 0, "Liquidity Density", text_color=color.white, text_size=txt_sz, text_halign=text.align_center, bgcolor=color.rgb(20, 20, 20))
+    
+    table.cell(tracker, 0, 1, "Level", text_color=color.white, text_size=txt_sz, text_halign=text.align_left, bgcolor=color.rgb(22, 22, 22))
+    table.cell(tracker, 1, 1, "Price", text_color=color.white, text_size=txt_sz, text_halign=text.align_center, bgcolor=color.rgb(22, 22, 22))
+    table.cell(tracker, 2, 1, "State", text_color=color.white, text_size=txt_sz, text_halign=text.align_left, bgcolor=color.rgb(22, 22, 22))
+    table.cell(tracker, 3, 1, "Vol", text_color=color.white, text_size=txt_sz, text_halign=text.align_right, bgcolor=color.rgb(22, 22, 22))
+    table.cell(tracker, 4, 1, "Delta", text_color=color.white, text_size=txt_sz, text_halign=text.align_right, bgcolor=color.rgb(22, 22, 22))
+    table.cell(tracker, 5, 1, "Density", text_color=color.white, text_size=txt_sz, text_halign=text.align_right, bgcolor=color.rgb(22, 22, 22))
+    
+    for r = 0 to 3
+        int row_y = r + 2
+        if r < array.size(a_selected_zones)
+            LiqZone zr = array.get(a_zones, array.get(a_selected_zones, r))
+            color lv_col = zr.is_short ? i_col_short : i_col_long
+            color d_col  = zr.delta > 0 ? color.lime : zr.delta < 0 ? color.red : color.gray
+            color w_col  = zr.density >= 95.0 ? color.lime : zr.density >= 80.0 ? color.yellow : color.gray
+            string lv_txt = str.tostring(zr.leverage) + "x " + (zr.is_short ? "Short" : "Long")
+            
+            table.cell(tracker, 0, row_y, lv_txt, text_color=lv_col, text_size=txt_sz, text_halign=text.align_left, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 1, row_y, str.tostring(zr.mid, format.mintick), text_color=color.white, text_size=txt_sz, text_halign=text.align_center, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 2, row_y, zr.state, text_color=f_status_color(zr.state), text_size=txt_sz, text_halign=text.align_left, bgcolor=color.rgb(15, 15, 15))
+            string vol_txt = zr.vol > 0 ? f_format_vol(zr.vol) : "-"
+            string delta_txt = zr.vol > 0 ? f_format_delta(zr.delta) : "-"
+            string density_txt = zr.density > 0 ? str.tostring(zr.density, "#.#") + "%" : "-"
+            table.cell(tracker, 3, row_y, vol_txt, text_color=color.white, text_size=txt_sz, text_halign=text.align_right, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 4, row_y, delta_txt, text_color=d_col, text_size=txt_sz, text_halign=text.align_right, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 5, row_y, density_txt, text_color=w_col, text_size=txt_sz, text_halign=text.align_right, bgcolor=color.rgb(15, 15, 15))
+        else
+            table.cell(tracker, 0, row_y, "-", text_color=color.gray, text_size=txt_sz, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 1, row_y, "-", text_color=color.gray, text_size=txt_sz, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 2, row_y, "-", text_color=color.gray, text_size=txt_sz, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 3, row_y, "-", text_color=color.gray, text_size=txt_sz, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 4, row_y, "-", text_color=color.gray, text_size=txt_sz, bgcolor=color.rgb(15, 15, 15))
+            table.cell(tracker, 5, row_y, "-", text_color=color.gray, text_size=txt_sz, bgcolor=color.rgb(15, 15, 15))
+    
+    table.merge_cells(tracker, 0, 6, 5, 6)
+    string fp_status = not na(req_fp) ? "FP: " + f_format_vol(nz(fp_vol)) + " | Δ: " + f_format_delta(nz(fp_delta)) : "FP: N/A"
+    table.cell(tracker, 0, 6, fp_status, text_color=color.gray, text_size=txt_sz, text_halign=text.align_center, bgcolor=color.rgb(20, 20, 20))
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ALMA PLOT
+// ══════════════════════════════════════════════════════════════════════════════
+
+plot(alma, "ALMA", color=color.new(color.blue, 50), linewidth=1)

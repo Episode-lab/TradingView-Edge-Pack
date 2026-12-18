@@ -4,6 +4,8 @@
 
 **Type:** Overlay · **Pine Script:** v6 · **File:** [`scripts/E5L.pine`](../scripts/E5L.pine)
 
+**Keywords:** tradingview, pine script v6, liquidity, liquidation levels, pivots, zones
+
 > **Note:** Native footprint is off by default. Full footprint use needs a paid TradingView plan.
 
 Episode 5: Liquidity Density is a chart-overlay liquidity-zone mapper.

@@ -4,6 +4,8 @@
 
 **Type:** Overlay dashboard · **Pine Script:** v6 · **File:** [`scripts/E4B.pine`](../scripts/E4B.pine)
 
+**Keywords:** tradingview, pine script v6, order flow, footprint, delta, dashboard
+
 > **Note:** Native footprint is off by default. Full footprint use needs a paid TradingView plan.
 
 Episode 4 Balance is an order-flow balance dashboard for comparing spot, perpetual, and broader volume pressure.

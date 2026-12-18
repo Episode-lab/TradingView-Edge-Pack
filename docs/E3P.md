@@ -4,6 +4,8 @@
 
 **Type:** Overlay dashboard · **Pine Script:** v6 · **File:** [`scripts/E3P.pine`](../scripts/E3P.pine)
 
+**Keywords:** tradingview, pine script v6, multi timeframe, pressure, correlation, dashboard
+
 Episode 3 Pressure is a multi-timeframe pressure dashboard that summarizes momentum intensity, directional bias, and market-correlation context.
 
 ## What it does

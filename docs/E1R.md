@@ -4,6 +4,8 @@
 
 **Type:** Overlay · **Pine Script:** v6 · **File:** [`scripts/E1R.pine`](../scripts/E1R.pine)
 
+**Keywords:** tradingview, pine script v6, reversal, momentum, pressure
+
 E1R is a chart-overlay reversal context tool that marks moments when directional pressure may be losing balance after an extended move.
 
 ## What it does

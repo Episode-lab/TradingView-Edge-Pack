@@ -4,6 +4,8 @@
 
 **Type:** Overlay dashboard · **Pine Script:** v6 · **File:** [`scripts/E7M.pine`](../scripts/E7M.pine)
 
+**Keywords:** tradingview, pine script v6, macroeconomics, dashboard, real yield
+
 Episode 7 Macro is a macro-regime dashboard for displaying broad economic risk conditions directly on the chart.
 
 ## What it does

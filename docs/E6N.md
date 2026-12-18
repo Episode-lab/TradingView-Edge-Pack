@@ -4,6 +4,8 @@
 
 **Type:** Overlay dashboard · **Pine Script:** v6 · **File:** [`scripts/E6N.pine`](../scripts/E6N.pine)
 
+**Keywords:** tradingview, pine script v6, order block, support resistance, order flow, dashboard
+
 > **Note:** Works only with a paid TradingView plan.
 
 Episode Narrative is a multi-module market-context dashboard that combines cross-exchange flow, structural imbalance, liquidity behavior, and multi-timeframe pressure into one narrative panel.

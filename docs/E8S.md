@@ -4,6 +4,8 @@
 
 **Type:** Overlay · **Pine Script:** v6 · **File:** [`scripts/E8S.pine`](../scripts/E8S.pine)
 
+**Keywords:** tradingview, pine script v6, supply and demand, stop loss, take profit, retest, alerts
+
 E8S is a visual setup indicator for TradingView. It marks potential BUY and SELL setups from confirmed price zones, shows a trade plan on the chart, and sends normalized alerts for the full lifecycle of the setup.
 
 ## How setups appear

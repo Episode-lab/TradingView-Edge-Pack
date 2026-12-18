@@ -4,6 +4,8 @@
 
 **Type:** Separate pane · **Pine Script:** v6 · **File:** [`scripts/E2A.pine`](../scripts/E2A.pine)
 
+**Keywords:** tradingview, pine script v6, volume analysis, statistics, absorption, anomaly
+
 Episode 2: Statistical Density is a separate-pane anomaly detector focused on unusual volume and range behavior.
 
 ## What it does

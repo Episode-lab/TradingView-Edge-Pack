@@ -1,4 +1,4 @@
-# Episode TradingView scripts
+# TradingView Edge Pack
 
 > Pine Script v6 indicators for TradingView by Episode Lab. Topics: reversal, order flow, order blocks, support and resistance zones, supply and demand, liquidity, macro dashboard, stop-loss and take-profit plan. For personal use and research. Not financial advice.
 

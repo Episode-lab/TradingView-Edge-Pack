@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for your interest in Episode TradingView scripts.
+Thank you for your interest in TradingView Edge Pack.
 
 ## Report a problem
 

@@ -1,12 +1,30 @@
-# Episode TradingView scripts
+# TradingView Edge Pack: Pine Script v6 Indicator Suite
 
 ![Pine Script v6](https://img.shields.io/badge/Pine_Script-v6-E8761F) ![Platform](https://img.shields.io/badge/platform-TradingView-2d2d2d) ![Scripts](https://img.shields.io/badge/scripts-8-E8761F) ![License](https://img.shields.io/badge/license-MPL--2.0-2d2d2d) ![Not financial advice](https://img.shields.io/badge/not-financial_advice-8a8a8a)
 
-Pine Script v6 indicators from [Episode Lab](https://github.com/Episode-lab). Each script is a context tool for the chart. None of them is a complete trading system. Topics covered: reversal, order flow and footprint, order blocks, support and resistance zones, supply and demand zones, liquidity and liquidation levels, multi-timeframe pressure, macro dashboards, and stop-loss and take-profit trade plans.
+**TradingView Edge Pack is a free Pine Script v6 indicator suite and chart-analysis toolkit for TradingView, built for crypto charts.** It has 8 indicators from [Episode Lab](https://github.com/Episode-lab). Each script is a context tool for the chart. None of them is a complete trading system. Topics covered: reversal, order flow and footprint, order blocks, support and resistance zones, supply and demand zones, liquidity and liquidation levels, multi-timeframe pressure, macro dashboards, and stop-loss and take-profit trade plans.
+
+*Keywords: TradingView indicators, Pine Script v6, Pine Script indicator suite, TradingView Edge Pack, ChartMaster Toolkit, chart analysis toolkit, technical analysis, moving averages, support and resistance, supply and demand zones, order flow, liquidity, crypto trading.*
 
 **Disclaimer.** These scripts are provided for personal use and research. They are not financial advice. They do not guarantee profit. Any statistics or results they show are calculated on historical data. Past results do not guarantee future results, and market conditions can change. TradingView may also object to some scripts because of their load on the chart engine. Use them at your own risk.
 
 [Русская версия](README.ru.md)
+
+## What the indicators analyse
+
+| Analysis | What it means in this pack | Scripts |
+|---|---|---|
+| Moving averages and smoothing | SMA, EMA, RMA (Wilder), ALMA and linear regression smooth momentum, volume and pressure readings. | E1R, E2A, E3P, E4B, E5L, E6N, E8S |
+| Momentum and oscillators | A stretched momentum state with a trigger line (crossover and crossunder), plus RSI and MFI inside the pressure dashboard. | E1R, E3P |
+| Volatility and statistics | Standard deviation, ATR, probability-style readings of volume and range, kurtosis and a regime-memory reading (persistent or mean-reverting). | E2A, E3P, E4B, E5L, E6N |
+| Volume analysis | Unusual volume against range. It separates expansion events from absorption events. | E2A, E4B |
+| Support and resistance, supply and demand zones | Zones built from confirmed swing points. Each zone gets a score from price reaction, volume context, touches and age. Breakouts and retests of zones. | E8S, E6N |
+| Order blocks and market structure | Structural zones and order blocks in one context panel. | E6N |
+| Order flow | Balance between spot and perpetual venues: dominance, climax, absorption and ignition. Native footprint is optional and needs a paid TradingView plan. | E4B, E6N |
+| Liquidity | Liquidation-density zones around confirmed pivots, with states: magnet, testing, absorption, loaded. | E5L, E6N |
+| Multi-timeframe pressure and correlation | A pressure score per timeframe, BTC and ETH correlation and a sentiment-style score. | E3P, E6N |
+| Macro regime | Interest rate, inflation, real yield, debt, GDP and M2 combined into one 0-100 risk score. | E7M |
+| Trade plan and alerts | BUY and SELL setups with entry, stop-loss and take-profit lines. Alerts for the full life of a setup. Statistics come from historical simulation only. | E8S |
 
 ## Scripts
 

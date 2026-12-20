@@ -1,11 +1,11 @@
 {
-  "name": "Episode TradingView scripts",
+  "name": "TradingView Edge Pack",
   "publisher": "Episode Lab",
   "language": "Pine Script v6",
   "platform": "TradingView",
   "license": "MPL-2.0",
   "notice": "For personal use and research. Not financial advice. No profit guarantee. Statistics are calculated on historical data only.",
-  "repository": "https://github.com/Episode-lab/episode-tradingview",
+  "repository": "https://github.com/Episode-lab/TradingView-Edge-Pack",
   "scripts": [
     {
       "id": "E1R",

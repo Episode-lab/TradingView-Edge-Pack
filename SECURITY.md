@@ -1,3 +1,5 @@
+**English** · [Русский](SECURITY.ru.md) · [Українська](SECURITY.uk.md) · [Deutsch](SECURITY.de.md) · [Français](SECURITY.fr.md) · [Türkçe](SECURITY.tr.md) · [Español](SECURITY.es.md)
+
 # Security policy
 
 ## What these scripts do
